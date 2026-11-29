@@ -16,6 +16,7 @@
 #include "../src/core/image_io.h"
 #include "dither_display.h"
 #include "tonemap.h"
+#include "wkview_anim.h"
 #ifdef WK_VIEWER_GUI
 #include <MiniFB.h>
 #endif
@@ -23,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -78,6 +80,13 @@ struct ViewerDocument {
     std::optional<wk::ImageInfo> info;
     ViewerPanel decoded_panel;
     std::optional<ViewerPanel> source_panel;
+    // Slice 5: the raw bytes are kept so later frames can be decoded
+    // lazily through the same loader the window shows (#wkview #anim).
+    std::vector<uint8_t> wk_bytes;
+    std::optional<wk::AnimationInfo> animation;
+    // Rasterized panel per frame, decoded lazily on first show.
+    // frames[0] is the panel load_document builds.
+    std::vector<std::optional<ViewerPanel>> frames;
 };
 
 struct Rect {
@@ -137,6 +146,10 @@ struct ViewerState {
     // --dither applies the measured display dither to the decoded
     // panel in the window only (opt-in, default off).
     bool dither_display = false;
+    // Slice 5: playback state for the current document (#wkview #anim).
+    wkview::AnimationPlayback playback{1, {}, 0};
+    std::chrono::steady_clock::time_point last_tick{};
+    size_t shown_frame = 0;
     uint32_t list_scroll = 0;
     bool dirty = true;
     unsigned last_window_width = 0;
@@ -1108,6 +1121,78 @@ wk::Result<std::pair<std::vector<ViewerItem>, size_t>> build_playlist(std::strin
     return std::make_pair(std::move(items), current_index);
 }
 
+// Slice 5: one frame rendered through the exact path the window
+// shows — decode_frame (Slice 2 + REFR resolution from Slice 4.3)
+// then rasterize (tone-map for HDR, direct copy for SDR 8-bit).
+// The same loader feeds the window, --frame and --verify-frames, so a
+// headless check exercises the pixels the viewer displays (#wkview).
+struct FrameRender {
+    DisplayBuffer image;
+    std::optional<DisplayBuffer> dithered;
+};
+
+wk::Result<FrameRender> render_frame(const std::vector<uint8_t>& bytes, uint32_t frame_index,
+                                     const wk::ImageInfo& info, bool linear_display,
+                                     bool dither_display) {
+    auto decoded = wk::decode_frame(bytes, frame_index);
+    if (!decoded) {
+        return std::unexpected(decoded.error());
+    }
+    FrameRender render;
+    render.image = rasterize(*decoded, info.cicp.transfer, info.cicp.primaries, linear_display);
+    if (dither_display) {
+        render.dithered = make_dithered_copy(render.image, info.cicp.matrix, info.cicp.full_range);
+    }
+    return render;
+}
+
+std::string animation_delay_text(const wk::AnimationInfo& animation) {
+    if (animation.frame_delays_ms.empty()) {
+        return "100 MS";
+    }
+    const uint16_t first = animation.frame_delays_ms[0];
+    bool all_same = true;
+    for (uint16_t delay : animation.frame_delays_ms) {
+        if (delay != first) {
+            all_same = false;
+            break;
+        }
+    }
+    if (all_same) {
+        return std::to_string(first) + " MS";
+    }
+    std::string text;
+    for (size_t i = 0; i < animation.frame_delays_ms.size(); ++i) {
+        if (i > 0) {
+            text += "/";
+        }
+        text += std::to_string(animation.frame_delays_ms[i]);
+    }
+    return text + " MS";
+}
+
+// File-level panel shell: label, info lines and colours shared by
+// every frame of a document (the image differs per frame).
+ViewerPanel make_decoded_panel_shell(const std::filesystem::path& wk_path,
+                                      const wk::ImageInfo& info,
+                                      const std::optional<wk::AnimationInfo>& animation) {
+    ViewerPanel panel;
+    panel.label = "WK: " + wk_path.filename().string();
+    panel.info_lines = make_wk_info_lines(wk_path.generic_string(),
+                                          file_size_or_zero(wk_path.generic_string()), info);
+    if (animation) {
+        panel.info_lines.push_back("DELAY: " + animation_delay_text(*animation));
+        panel.info_lines.push_back(
+            "LOOP: " + (animation->loop_count == 0 ? std::string("INF")
+                                                   : std::to_string(animation->loop_count)));
+    }
+    panel.label_bg = pack_rgba(168, 112, 24, 255);
+    panel.label_text = pack_rgba(255, 245, 220, 255);
+    panel.info_bg = pack_rgba(44, 34, 18, 255);
+    panel.info_text = pack_rgba(255, 236, 196, 255);
+    return panel;
+}
+
 ViewerDocument load_document(const ViewerItem& item, bool linear_display, bool dither_display) {
     ViewerDocument document;
     document.wk_path = item.wk_path;
@@ -1140,11 +1225,31 @@ ViewerDocument load_document(const ViewerItem& item, bool linear_display, bool d
         return document;
     }
 
-    auto decoded = wk::decode(*wk_bytes);
-    if (!decoded) {
+    document.wk_bytes = *wk_bytes;
+    document.info = *info;
+    if (info->is_animated) {
+        auto animation = wk::get_animation_info(*wk_bytes);
+        if (!animation) {
+            document.decoded_panel = make_message_panel(
+                "WK: " + item.wk_path.filename().string(),
+                make_error_lines(item.wk_path.generic_string(), animation.error().message),
+                pack_rgba(160, 64, 64, 255),
+                pack_rgba(255, 240, 240, 255),
+                pack_rgba(48, 24, 24, 255),
+                pack_rgba(255, 220, 220, 255),
+                pack_rgba(24, 12, 12, 255),
+                pack_rgba(210, 90, 90, 255));
+            return document;
+        }
+        document.animation = *animation;
+        document.frames.resize(info->frame_count);
+    }
+
+    auto rendered = render_frame(*wk_bytes, 0, *info, linear_display, dither_display);
+    if (!rendered) {
         document.decoded_panel = make_message_panel(
             "WK: " + item.wk_path.filename().string(),
-            make_error_lines(item.wk_path.generic_string(), decoded.error().message),
+            make_error_lines(item.wk_path.generic_string(), rendered.error().message),
             pack_rgba(160, 64, 64, 255),
             pack_rgba(255, 240, 240, 255),
             pack_rgba(48, 24, 24, 255),
@@ -1154,24 +1259,17 @@ ViewerDocument load_document(const ViewerItem& item, bool linear_display, bool d
         return document;
     }
 
-    document.info = *info;
     // The decoded wk::Image does not carry CICP (its constructor
     // defaults it), so the transfer and primaries come from the FHDR
     // header read above. No public struct changes for this.
-    document.decoded_panel.image =
-        rasterize(*decoded, info->cicp.transfer, info->cicp.primaries, linear_display);
-    if (dither_display) {
-        document.decoded_panel.dithered_image = make_dithered_copy(
-            document.decoded_panel.image, info->cicp.matrix, info->cicp.full_range);
+    document.decoded_panel = make_decoded_panel_shell(item.wk_path, *info, document.animation);
+    document.decoded_panel.image = std::move(rendered->image);
+    if (rendered->dithered.has_value()) {
+        document.decoded_panel.dithered_image = std::move(rendered->dithered);
     }
-    document.decoded_panel.label = "WK: " + item.wk_path.filename().string();
-    document.decoded_panel.info_lines = make_wk_info_lines(item.wk_path.generic_string(),
-                                                           file_size_or_zero(item.wk_path.generic_string()),
-                                                           *info);
-    document.decoded_panel.label_bg = pack_rgba(168, 112, 24, 255);
-    document.decoded_panel.label_text = pack_rgba(255, 245, 220, 255);
-    document.decoded_panel.info_bg = pack_rgba(44, 34, 18, 255);
-    document.decoded_panel.info_text = pack_rgba(255, 236, 196, 255);
+    if (document.animation) {
+        document.frames[0] = document.decoded_panel;
+    }
 
     if (!item.has_source) {
         return document;
@@ -1233,6 +1331,17 @@ std::string build_window_title(const ViewerState& state) {
         title += " - ERROR";
     }
 
+    // Slice 5: which frame is showing, and whether it is playing.
+    if (state.document.animation && state.document.info) {
+        title += " - frame ";
+        title += std::to_string(state.shown_frame + 1);
+        title += "/";
+        title += std::to_string(state.document.info->frame_count);
+        title += state.playback.finished() ? " - end"
+                 : state.playback.playing() ? " - playing"
+                                            : " - paused";
+    }
+
     if (state.compare_requested && state.document.source_panel.has_value()) {
         title += " - compare ";
         title += state.document.source_panel->label.substr(8);
@@ -1256,11 +1365,24 @@ std::string make_header_text(const ViewerState& state) {
         text += "X";
         text += std::to_string(state.document.info->height);
     }
+    // Slice 5: frame indicator for animated documents.
+    if (state.document.animation && state.document.info) {
+        text += "  FRAME ";
+        text += std::to_string(state.shown_frame + 1);
+        text += " OF ";
+        text += std::to_string(state.document.info->frame_count);
+        text += state.playback.finished() ? "  END"
+                 : state.playback.playing() ? "  PLAYING"
+                                            : "  PAUSED";
+    }
     return text;
 }
 
 std::string make_footer_text(const ViewerState& state) {
     std::string text = "LEFT RIGHT NAV  UP DOWN LIST  CLICK SELECT  I DETAILS  L LIBRARY  TAB COMPARE  ESC EXIT";
+    if (state.document.animation) {
+        text += "  SPACE PLAY  , . FRAME";
+    }
     if (!state.document.source_panel.has_value()) {
         text += "  SOURCE NONE";
     } else if (!state.compare_requested) {
@@ -1529,10 +1651,69 @@ void ensure_selection_visible(ViewerState& state) {
     clamp_scroll(state);
 }
 
+void reset_playback(ViewerState& state) {
+    state.shown_frame = 0;
+    if (state.document.animation && state.document.info) {
+        state.playback = wkview::AnimationPlayback(state.document.info->frame_count,
+                                                   state.document.animation->frame_delays_ms,
+                                                   state.document.animation->loop_count);
+        state.playback.play();
+    } else {
+        state.playback = wkview::AnimationPlayback(1, {}, 0);
+    }
+    state.last_tick = std::chrono::steady_clock::now();
+}
+
 void load_current_document(ViewerState& state) {
     state.document =
         load_document(state.items[state.current_index], state.linear_display, state.dither_display);
+    reset_playback(state);
     state.dirty = true;
+}
+
+// Slice 5: shows frame frame_index of the current document through
+// the same loader the window uses, decoding lazily on first show and
+// caching the rasterized panel. Returns false when the frame fails to
+// decode (an error panel is shown instead of a stale frame).
+// #wkview #anim
+bool show_frame(ViewerState& state, size_t frame_index) {
+    if (!state.document.animation || !state.document.info ||
+        frame_index >= state.document.frames.size()) {
+        return false;
+    }
+    if (!state.document.frames[frame_index].has_value()) {
+        auto rendered = render_frame(state.document.wk_bytes, static_cast<uint32_t>(frame_index),
+                                     *state.document.info, state.linear_display,
+                                     state.dither_display);
+        ViewerPanel panel;
+        if (!rendered) {
+            panel = make_message_panel(
+                "WK: " + state.document.wk_path.filename().string(),
+                make_error_lines(state.document.wk_path.generic_string(),
+                                 "frame " + std::to_string(frame_index) + ": " +
+                                     rendered.error().message),
+                pack_rgba(160, 64, 64, 255),
+                pack_rgba(255, 240, 240, 255),
+                pack_rgba(48, 24, 24, 255),
+                pack_rgba(255, 220, 220, 255),
+                pack_rgba(24, 12, 12, 255),
+                pack_rgba(210, 90, 90, 255));
+            state.document.frames[frame_index] = std::move(panel);
+            state.document.decoded_panel = *state.document.frames[frame_index];
+            state.shown_frame = frame_index;
+            state.dirty = true;
+            return false;
+        }
+        panel = make_decoded_panel_shell(state.document.wk_path, *state.document.info,
+                                         state.document.animation);
+        panel.image = std::move(rendered->image);
+        panel.dithered_image = std::move(rendered->dithered);
+        state.document.frames[frame_index] = std::move(panel);
+    }
+    state.document.decoded_panel = *state.document.frames[frame_index];
+    state.shown_frame = frame_index;
+    state.dirty = true;
+    return true;
 }
 
 void set_current_index(ViewerState& state, size_t index) {
@@ -1618,6 +1799,27 @@ bool handle_keyboard(ViewerState& state, const uint8_t* keys) {
     if (pressed_once(keys, state.previous_keys, MFB_KB_KEY_TAB) && state.document.source_panel.has_value()) {
         state.compare_requested = !state.compare_requested;
         state.dirty = true;
+    }
+    // Slice 5: animation playback controls (#wkview #anim). Space
+    // toggles play/pause; comma and period step one frame (and pause).
+    if (state.document.animation) {
+        if (pressed_once(keys, state.previous_keys, MFB_KB_KEY_SPACE)) {
+            if (state.playback.playing()) {
+                state.playback.pause();
+            } else {
+                state.playback.play();
+            }
+            state.last_tick = std::chrono::steady_clock::now();
+            state.dirty = true;
+        }
+        if (pressed_once(keys, state.previous_keys, MFB_KB_KEY_PERIOD)) {
+            state.playback.step_next();
+            show_frame(state, state.playback.current_frame());
+        }
+        if (pressed_once(keys, state.previous_keys, MFB_KB_KEY_COMMA)) {
+            state.playback.step_prev();
+            show_frame(state, state.playback.current_frame());
+        }
     }
 
     return true;
@@ -1914,6 +2116,52 @@ struct TerminalViewOptions {
     bool no_color = false;
 };
 
+// FNV-1a 64-bit: a change-detection hash for --verify-frames output
+// (not cryptographic; the gate script recomputes the same hash from
+// wkdec output and compares it frame by frame).
+uint64_t fnv1a_hash(const uint8_t* data, size_t size) {
+    uint64_t hash = 14695981039346656037ull;
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= data[i];
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
+// Slice 5: headless animation check through the viewer path. Every
+// frame is rendered by the same loader the window shows; the printed
+// hash covers the rasterized RGBA bytes, so a gate script can compare
+// each frame against wkdec output pixel for pixel. Exits 0 only when
+// every frame decodes and matches the file dimensions. (#wkview #anim)
+int run_verify_frames(ViewerState& state) {
+    if (!state.document.info) {
+        std::cerr << "Error: cannot verify frames of an unreadable file\n";
+        return 1;
+    }
+    const uint32_t count = state.document.info->frame_count;
+    for (uint32_t k = 0; k < count; ++k) {
+        if (state.document.animation && !show_frame(state, k)) {
+            std::cerr << "Error: frame " << k << " failed to decode through the viewer path\n";
+            return 1;
+        }
+        const DisplayBuffer& image = state.document.decoded_panel.image;
+        if (image.width != state.document.info->width ||
+            image.height != state.document.info->height) {
+            std::cerr << "Error: frame " << k << " has wrong size " << image.width << 'x'
+                      << image.height << " (expected " << state.document.info->width << 'x'
+                      << state.document.info->height << ")\n";
+            return 1;
+        }
+        const uint64_t hash = fnv1a_hash(
+            reinterpret_cast<const uint8_t*>(image.pixels.data()),
+            image.pixels.size() * sizeof(uint32_t));
+        std::cout << "FRAME " << k << ' ' << image.width << 'x' << image.height << ' '
+                  << std::hex << std::setw(16) << std::setfill('0') << hash << std::dec << '\n';
+    }
+    std::cout << "VERIFY OK: " << count << (count == 1 ? " frame\n" : " frames\n");
+    return 0;
+}
+
 int run_terminal_viewer(const ViewerState& state, const TerminalViewOptions& options) {
     const ViewerDocument& document = state.document;
     const TerminalSize size = terminal_size();
@@ -1996,6 +2244,10 @@ void print_usage() {
         << "  --no-color            Grayscale brightness ramp instead of truecolor\n"
         << "  --linear              Disable HDR tone-mapping (linear 16-bit downscale)\n"
         << "  --dither              Display dither on Flat/Sky blocks (Gaussian sigma=1, window only)\n"
+        << "  --frame N             Show frame N of an animated file (0-based, paused)\n"
+        << "  --verify-frames       Headless check: render every frame through the viewer path\n"
+        << "                        and print one FNV-1a hash per frame (exit 0 only when all\n"
+        << "                        frames decode at the file dimensions)\n"
         << "\nControls (window mode):\n"
         << "  Left/Right or A/D   Previous or next WK file\n"
         << "  Up/Down             Move selection in the file list\n"
@@ -2003,6 +2255,8 @@ void print_usage() {
         << "  I                   Toggle details pane\n"
         << "  L                   Toggle file list sidebar\n"
         << "  Tab                 Toggle compare panel when source exists\n"
+        << "  Space               Play or pause the animation\n"
+        << "  , / .               Step one frame back or forward (pauses)\n"
         << "  Mouse click         Select a file from the sidebar\n"
         << "  Mouse wheel         Scroll the file list\n"
         << "  Esc                 Exit viewer\n";
@@ -2016,6 +2270,8 @@ int main(int argc, char* argv[]) {
     TerminalViewOptions terminal_options;
     bool linear_display = false;
     bool dither_display = false;
+    bool verify_frames = false;
+    std::optional<uint32_t> initial_frame;
     std::vector<std::string> positional;
 
     for (int i = 1; i < argc; ++i) {
@@ -2047,6 +2303,24 @@ int main(int argc, char* argv[]) {
         }
         if (arg == "--no-color") {
             terminal_options.no_color = true;
+            continue;
+        }
+        if (arg == "--verify-frames") {
+            verify_frames = true;
+            continue;
+        }
+        if (arg == "--frame") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --frame needs a frame index\n";
+                return 1;
+            }
+            const std::string value(argv[++i]);
+            const long parsed = std::strtol(value.c_str(), nullptr, 10);
+            if (parsed < 0 || parsed > 1000000) {
+                std::cerr << "Error: --frame needs a non-negative integer, got '" << value << "'\n";
+                return 1;
+            }
+            initial_frame = static_cast<uint32_t>(parsed);
             continue;
         }
         if (arg == "--width") {
@@ -2093,6 +2367,30 @@ int main(int argc, char* argv[]) {
     state.dither_display = dither_display;
     state.document =
         load_document(state.items[state.current_index], state.linear_display, state.dither_display);
+    reset_playback(state);
+
+    // Slice 5: --verify-frames runs headless through the viewer path
+    // and ignores --frame (it checks every frame). --frame selects the
+    // initial frame and pauses there, so a screenshot is deterministic.
+    if (verify_frames) {
+        return run_verify_frames(state);
+    }
+    if (initial_frame.has_value()) {
+        if (!state.document.animation || !state.document.info) {
+            std::cerr << "Error: --frame needs an animated file\n";
+            return 1;
+        }
+        if (*initial_frame >= state.document.info->frame_count) {
+            std::cerr << "Error: --frame " << *initial_frame << " out of range: file has "
+                      << state.document.info->frame_count << " frames\n";
+            return 1;
+        }
+        if (!show_frame(state, *initial_frame)) {
+            std::cerr << "Error: frame " << *initial_frame << " failed to decode\n";
+            return 1;
+        }
+        state.playback.pause();
+    }
 
     // Smart default: a window when a display exists, otherwise the
     // terminal. --cli forces the terminal, --window forces a window.
@@ -2156,6 +2454,18 @@ int main(int argc, char* argv[]) {
             break;
         }
         handle_mouse(state, window, mouse_buttons);
+
+        // Slice 5: advance the animation clock (#wkview #anim).
+        if (state.document.animation) {
+            const auto now = std::chrono::steady_clock::now();
+            const uint64_t elapsed_ms = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - state.last_tick)
+                    .count());
+            state.last_tick = now;
+            if (state.playback.tick(elapsed_ms)) {
+                show_frame(state, state.playback.current_frame());
+            }
+        }
 
         copy_key_buffer(state.previous_keys, keys);
         copy_mouse_buttons(state.previous_mouse_buttons, mouse_buttons);

@@ -358,6 +358,18 @@ namespace wk
     [[nodiscard]] Result<Image> decode_frame(std::span<const uint8_t> data, uint32_t frame_index,
                                              const DecoderConfig &config = {});
 
+    // Animation timing (SPEC Section 4): the per-frame delay_ms list,
+    // the loop_count (0 = infinite) and the background_rgba the viewer
+    // needs for playback. A still image has no ANIM chunk, so this
+    // returns InvalidParameter for stills. #anim #wkview #fase9
+    struct AnimationInfo {
+        uint16_t loop_count = 0;
+        uint32_t background_rgba = 0;
+        std::vector<uint16_t> frame_delays_ms;
+    };
+
+    [[nodiscard]] Result<AnimationInfo> get_animation_info(std::span<const uint8_t> data);
+
     constexpr std::string_view version() { return "0.2.8"; }
 
 }

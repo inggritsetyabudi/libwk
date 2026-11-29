@@ -54,6 +54,23 @@ Result<ImageInfo> get_info_impl(std::span<const uint8_t> data) {
     return info;
 }
 
+Result<AnimationInfo> get_animation_info_impl(std::span<const uint8_t> data) {
+    auto file = parse_container(data);
+    if (!file) return std::unexpected(file.error());
+    if (!file->animation) {
+        return std::unexpected(Error{ErrorCode::InvalidParameter, "not an animated file"});
+    }
+
+    AnimationInfo info;
+    info.loop_count = file->animation->loop_count;
+    info.background_rgba = file->animation->background_rgba;
+    info.frame_delays_ms.reserve(file->animation->frames.size());
+    for (const auto& frame : file->animation->frames) {
+        info.frame_delays_ms.push_back(frame.delay_ms);
+    }
+    return info;
+}
+
 // Peeks the lossy layout tag of a tile payload (the quant tables plus
 // the block dimensions precede it). Returns nullopt when the payload
 // is too short to hold a tag; the tile decode reports that truncation.
@@ -791,6 +808,18 @@ Result<ImageInfo> get_info(std::span<const uint8_t> data) {
         return std::unexpected(Error{ErrorCode::DecodeFailed, std::string("exception while reading info: ") + e.what()});
     } catch (...) {
         return std::unexpected(Error{ErrorCode::DecodeFailed, "unknown exception while reading info"});
+    }
+}
+
+Result<AnimationInfo> get_animation_info(std::span<const uint8_t> data) {
+    try {
+        return get_animation_info_impl(data);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(Error{ErrorCode::OutOfMemory, "out of memory while reading animation info"});
+    } catch (const std::exception& e) {
+        return std::unexpected(Error{ErrorCode::DecodeFailed, std::string("exception while reading animation info: ") + e.what()});
+    } catch (...) {
+        return std::unexpected(Error{ErrorCode::DecodeFailed, "unknown exception while reading animation info"});
     }
 }
 

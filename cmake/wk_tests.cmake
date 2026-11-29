@@ -67,6 +67,8 @@ if(WK_BUILD_TESTS)
     wk_add_test(animation_ref_validation_test tests/animation_ref_validation_test.cpp)
     wk_add_test(animation_encoder_reuse_test tests/animation_encoder_reuse_test.cpp)
     wk_add_test(animation_decoder_reuse_test tests/animation_decoder_reuse_test.cpp)
+    wk_add_test(animation_playback_test tests/animation_playback_test.cpp)
+    wk_add_test(animation_info_test tests/animation_info_test.cpp)
 
     # ASan Debug builds make the encode-heavy tests extremely slow: one
     # 16x16 full-entropy encode costs ~65 s under ASan vs 3 s in Release
