@@ -1762,11 +1762,162 @@ Result<TileEncodeResult> encode_lossy_tile(
         syntax_flags |= kLossyTileSyntaxFlagAdaptiveCoefficientSigns;
     }
 
+    // Layout V12 (merged rANS streams): re-encode the coefficient
+    // payloads with one rANS stream per payload and keep them only
+    // when the whole tile is strictly smaller. The comparison is on
+    // the tile total, including the sections V12 adds when the tile
+    // would otherwise take a lower layout (empty superblock map,
+    // quant-scale streams, syntax-flags byte, rANS modes/spans) — so
+    // no tile can regress, including pathological ones (empty
+    // payload, single segment).
+    bool use_merged_rans_streams = false;
+    Result<std::vector<uint8_t>> y_merged_coeff_payload = std::vector<uint8_t>{};
+    Result<std::vector<uint8_t>> cb_merged_coeff_payload = std::vector<uint8_t>{};
+    Result<std::vector<uint8_t>> cr_merged_coeff_payload = std::vector<uint8_t>{};
+    Result<std::vector<uint8_t>> alpha_merged_coeff_payload = std::vector<uint8_t>{};
+    Result<std::vector<uint8_t>> shared_merged_chroma_payload = std::vector<uint8_t>{};
+    bool merged_use_shared_chroma_coeff_tables = final_use_shared_chroma_coeff_tables;
+    {
+        LossyCoeffStreamConfig merged_coeff_config = selected_coeff_config;
+        merged_coeff_config.use_table_bank = use_coefficient_table_bank;
+        merged_coeff_config.use_table_cluster_selection = use_coefficient_table_bank;
+        merged_coeff_config.use_parametric_m3_tables = use_coefficient_table_bank;  // #m3
+        merged_coeff_config.elide_single_symbol_streams = use_elide_single_symbol_streams;
+        merged_coeff_config.use_significance_maps = use_coefficient_significance_maps;
+        merged_coeff_config.use_adaptive_sign_streams = use_adaptive_coefficient_signs;
+        merged_coeff_config.use_merged_rans_streams = true;
+
+        y_merged_coeff_payload = encode_lossy_plane_payload(
+            y_quantized_blocks, y_spans, y_max_coeff_span, merged_coeff_config);
+        if (!y_merged_coeff_payload) {
+            return std::unexpected(y_merged_coeff_payload.error());
+        }
+        cb_merged_coeff_payload = encode_lossy_plane_payload(
+            cb_quantized_blocks, chroma_spans, chroma_max_coeff_span, merged_coeff_config);
+        if (!cb_merged_coeff_payload) {
+            return std::unexpected(cb_merged_coeff_payload.error());
+        }
+        cr_merged_coeff_payload = encode_lossy_plane_payload(
+            cr_quantized_blocks, chroma_spans, chroma_max_coeff_span, merged_coeff_config);
+        if (!cr_merged_coeff_payload) {
+            return std::unexpected(cr_merged_coeff_payload.error());
+        }
+        if (has_alpha) {
+            alpha_merged_coeff_payload = encode_lossy_plane_payload(
+                a_quantized_blocks, alpha_spans, alpha_max_coeff_span, merged_coeff_config);
+            if (!alpha_merged_coeff_payload) {
+                return std::unexpected(alpha_merged_coeff_payload.error());
+            }
+        }
+        shared_merged_chroma_payload = encode_lossy_chroma_payload(
+            cb_quantized_blocks, cr_quantized_blocks, chroma_spans, chroma_max_coeff_span,
+            merged_coeff_config);
+        if (!shared_merged_chroma_payload) {
+            return std::unexpected(shared_merged_chroma_payload.error());
+        }
+
+        merged_use_shared_chroma_coeff_tables =
+            shared_merged_chroma_payload->size() <
+            cb_merged_coeff_payload->size() + cr_merged_coeff_payload->size();
+        const size_t merged_chroma_coeff_payload_bytes = merged_use_shared_chroma_coeff_tables
+            ? shared_merged_chroma_payload->size()
+            : (cb_merged_coeff_payload->size() + cr_merged_coeff_payload->size());
+        const size_t current_chroma_coeff_payload_bytes = final_use_shared_chroma_coeff_tables
+            ? final_shared_chroma_coeff_payload.size()
+            : (final_independent_cb_coeff_payload.size() +
+               final_independent_cr_coeff_payload.size());
+        // Promotion cost: sections V12 always carries that the
+        // would-be layout may not. The superblock map is empty here
+        // when the tile does not use it (2 B count); the scale
+        // streams are empty too when the tile does not write them
+        // (measured, not assumed); the flags byte is missing only on
+        // V5/V4 tiles. V12 requires rANS modes/spans (it is V11 in
+        // every respect except the coefficient streams, and V11
+        // always carries them), so a tile with packed modes/spans
+        // can never take V12 — the merged win is gated on
+        // use_rans_modes_spans below, and no mode/span delta is
+        // owed here.
+        const bool map_present = use_v9_superblock_map || write_v11 || uses_cclm;
+        const bool scales_present = use_v7 || use_rans_modes_spans || map_present;
+        // The would-be layout writes a flags byte on every branch
+        // except V5/V4; V9/V10/V11 imply rANS modes/spans, so the
+        // map term below is subsumed by use_rans_modes_spans and is
+        // kept only to mirror the ladder's branch conditions.
+        const bool flags_present =
+            use_adaptive_span_streams || use_split_magnitude_signs ||
+            final_use_shared_chroma_coeff_tables || use_coefficient_table_bank ||
+            use_elide_single_symbol_streams || use_coefficient_significance_maps ||
+            use_adaptive_coefficient_signs || use_v7 || use_rans_modes_spans;
+        size_t scale_stream_bytes = 0;
+        if (!scales_present) {
+            ByteWriter scale_writer;
+            write_quant_scale_stream(scale_writer, y_blocks);
+            write_quant_scale_stream(scale_writer, cb_blocks);
+            scale_stream_bytes = scale_writer.finish().size();
+        }
+        const int64_t promotion_bytes =
+            (map_present ? 0 : 2) +
+            (scales_present ? 0 : static_cast<int64_t>(scale_stream_bytes));
+        const int64_t merged_total =
+            static_cast<int64_t>(y_merged_coeff_payload->size() +
+                                 merged_chroma_coeff_payload_bytes +
+                                 (has_alpha ? alpha_merged_coeff_payload->size() : 0u) + 1u) +
+            promotion_bytes;
+        const int64_t current_total =
+            static_cast<int64_t>(final_y_payload.size() + current_chroma_coeff_payload_bytes +
+                                 (has_alpha ? final_alpha_payload.size() : 0u) +
+                                 (flags_present ? 1u : 0u));
+        use_merged_rans_streams =
+            use_rans_modes_spans && merged_total < current_total;
+    }
+
+    const auto& v12_y_payload = use_merged_rans_streams ? *y_merged_coeff_payload : final_y_payload;
+    const auto& v12_alpha_payload =
+        use_merged_rans_streams ? *alpha_merged_coeff_payload : final_alpha_payload;
+    const auto& v12_independent_cb_payload =
+        use_merged_rans_streams ? *cb_merged_coeff_payload : final_independent_cb_coeff_payload;
+    const auto& v12_independent_cr_payload =
+        use_merged_rans_streams ? *cr_merged_coeff_payload : final_independent_cr_coeff_payload;
+    const auto& v12_shared_chroma_payload =
+        use_merged_rans_streams ? *shared_merged_chroma_payload : final_shared_chroma_coeff_payload;
+    const bool v12_use_shared_chroma_coeff_tables =
+        use_merged_rans_streams ? merged_use_shared_chroma_coeff_tables
+                                : final_use_shared_chroma_coeff_tables;
+
+    // #rans: the syntax-flags byte is written from the tile's actual
+    // chroma layout, and the merged rung may choose shared chroma
+    // tables where the would-be layout chose independent ones (or
+    // vice versa). The flag must follow the V12 choice, or the
+    // decoder reads one shared payload as two plane payloads (or the
+    // reverse) and fails on garbage tables.
+    if (use_merged_rans_streams) {
+        if (v12_use_shared_chroma_coeff_tables) {
+            syntax_flags |= kLossyTileSyntaxFlagSharedChromaCoeffTables;
+        } else {
+            syntax_flags &= static_cast<uint8_t>(~kLossyTileSyntaxFlagSharedChromaCoeffTables);
+        }
+    }
+
     // TileStats checkpoints: layout tag + flags (+ block dims) and the
     // V7 scale streams, measured as writer-size deltas.
     size_t layout_bytes = 0;
     size_t v7_scale_bytes = 0;
-    if (write_v11 || uses_cclm) {
+    if (use_merged_rans_streams) {
+        // Layout V12: like V11 (flags byte + scale streams +
+        // superblock map + rANS modes and spans), plus each
+        // coefficient payload carries one merged rANS stream instead
+        // of one per coefficient position.
+        tile_writer.write_u32(kLossyTileLayoutTagV12);
+        tile_writer.write_u8(syntax_flags);
+        layout_bytes = block_dims_bytes + mark_bytes();
+        write_quant_scale_stream(tile_writer, y_blocks);
+        write_quant_scale_stream(tile_writer, cb_blocks);
+        v7_scale_bytes = mark_bytes();
+        auto map_result = write_superblock_quant_map(tile_writer, superblock_scales);
+        if (!map_result) {
+            return std::unexpected(map_result.error());
+        }
+    } else if (write_v11 || uses_cclm) {
         // Layout V11: like V10 (flags byte + scale streams + superblock
         // map + rANS modes and spans), plus the tile's chroma
         // subsampling is signalled by the TILE_CHROMA_420 bit in the
@@ -1881,12 +2032,12 @@ Result<TileEncodeResult> encode_lossy_tile(
     }
     const size_t max_span_bytes = mark_bytes();
 
-    tile_writer.write_bytes(final_y_payload);
-    if (final_use_shared_chroma_coeff_tables) {
-        tile_writer.write_bytes(final_shared_chroma_coeff_payload);
+    tile_writer.write_bytes(v12_y_payload);
+    if (v12_use_shared_chroma_coeff_tables) {
+        tile_writer.write_bytes(v12_shared_chroma_payload);
     } else {
-        tile_writer.write_bytes(final_independent_cb_coeff_payload);
-        tile_writer.write_bytes(final_independent_cr_coeff_payload);
+        tile_writer.write_bytes(v12_independent_cb_payload);
+        tile_writer.write_bytes(v12_independent_cr_payload);
     }
 
     if (has_alpha) {
@@ -1902,7 +2053,7 @@ Result<TileEncodeResult> encode_lossy_tile(
         if (use_plane_max_coeff_spans) {
             tile_writer.write_u8(alpha_max_coeff_span);
         }
-        tile_writer.write_bytes(final_alpha_payload);
+        tile_writer.write_bytes(v12_alpha_payload);
     }
 
     float score = compute_quality_score(tile_y_data.data(), reconstructed_y.data(), tw, th, max_val);
@@ -1912,6 +2063,7 @@ Result<TileEncodeResult> encode_lossy_tile(
     result.tile_y = static_cast<uint16_t>(tile_y);
     result.subsampling = subsampling;
     result.is_v11 = write_v11;
+    result.is_v12 = use_merged_rans_streams;
     result.compressed = tile_writer.finish();
     result.quality_score = score;
     if (stats != nullptr) {
@@ -1927,18 +2079,19 @@ Result<TileEncodeResult> encode_lossy_tile(
         final_coeff_config.elide_single_symbol_streams = use_elide_single_symbol_streams;
         final_coeff_config.use_significance_maps = use_coefficient_significance_maps;
         final_coeff_config.use_adaptive_sign_streams = use_adaptive_coefficient_signs;
+        final_coeff_config.use_merged_rans_streams = use_merged_rans_streams;
 
         LossyCoeffPayloadStats y_stats{};
         auto y_re = encode_lossy_plane_payload(y_quantized_blocks, y_spans, y_max_coeff_span,
                                                final_coeff_config, &y_stats);
         LossyCoeffPayloadStats chroma_stats{};
         LossyCoeffPayloadStats alpha_stats{};
-        if (y_re && y_re->size() == final_y_payload.size()) {
-            if (final_use_shared_chroma_coeff_tables) {
+        if (y_re && y_re->size() == v12_y_payload.size()) {
+            if (v12_use_shared_chroma_coeff_tables) {
                 auto c_re = encode_lossy_chroma_payload(cb_quantized_blocks, cr_quantized_blocks,
                                                         chroma_spans, chroma_max_coeff_span,
                                                         final_coeff_config, &chroma_stats);
-                if (!c_re || c_re->size() != final_shared_chroma_coeff_payload.size()) {
+                if (!c_re || c_re->size() != v12_shared_chroma_payload.size()) {
                     chroma_stats = {};
                 }
             } else {
@@ -1949,8 +2102,8 @@ Result<TileEncodeResult> encode_lossy_tile(
                 auto cr_re = encode_lossy_plane_payload(cr_quantized_blocks, chroma_spans,
                                                         chroma_max_coeff_span, final_coeff_config, &cr_stats);
                 if (cb_re && cr_re &&
-                    cb_re->size() == final_independent_cb_coeff_payload.size() &&
-                    cr_re->size() == final_independent_cr_coeff_payload.size()) {
+                    cb_re->size() == v12_independent_cb_payload.size() &&
+                    cr_re->size() == v12_independent_cr_payload.size()) {
                     chroma_stats.flag_bytes = cb_stats.flag_bytes + cr_stats.flag_bytes;
                     chroma_stats.table_bytes = cb_stats.table_bytes + cr_stats.table_bytes;
                     chroma_stats.stream_bytes = cb_stats.stream_bytes + cr_stats.stream_bytes;
@@ -1967,7 +2120,7 @@ Result<TileEncodeResult> encode_lossy_tile(
             if (has_alpha) {
                 auto a_re = encode_lossy_plane_payload(a_quantized_blocks, alpha_spans,
                                                        alpha_max_coeff_span, final_coeff_config, &alpha_stats);
-                if (!a_re || a_re->size() != final_alpha_payload.size()) {
+                if (!a_re || a_re->size() != v12_alpha_payload.size()) {
                     alpha_stats = {};
                 }
             }

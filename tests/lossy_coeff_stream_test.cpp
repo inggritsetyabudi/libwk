@@ -167,6 +167,273 @@ TEST(LossyCoeffStreamTest, SharedChromaPayloadRoundTripsAcrossTableModes) {
     }
 }
 
+TEST(LossyCoeffStreamTest, MergedRansStreamsRoundTripPlanePayload) {
+    // #rans: satu stream rANS per payload (V12), bukan satu per posisi.
+    // Matriks konfigurasi yang sama dengan PlanePayloadRoundTripsAcrossTableModes,
+    // ditambah flag merged — setiap kombinasi harus round-trip identik dan
+    // tidak menyisakan byte.
+    const std::array<DctBlockI16, 3> blocks = {
+        make_block({{0, 12}, {1, -4}, {3, 2}}),
+        make_block({{0, -12}, {1, 4}, {2, 1}}),
+        make_block({{0, 6}})
+    };
+    const std::array<uint8_t, 3> spans = {4, 3, 1};
+
+    for (const LossyCoeffStreamConfig config : {
+             LossyCoeffStreamConfig{.use_plane_max_coeff_span = false,
+                                    .adaptive_coefficient_tables = false,
+                                    .split_magnitude_signs = false,
+                                    .use_merged_rans_streams = true},
+             LossyCoeffStreamConfig{.use_plane_max_coeff_span = false,
+                                    .adaptive_coefficient_tables = true,
+                                    .split_magnitude_signs = false,
+                                    .use_merged_rans_streams = true},
+             LossyCoeffStreamConfig{.use_plane_max_coeff_span = true,
+                                    .adaptive_coefficient_tables = true,
+                                    .split_magnitude_signs = true,
+                                    .use_merged_rans_streams = true},
+             LossyCoeffStreamConfig{.use_plane_max_coeff_span = false,
+                                    .adaptive_coefficient_tables = true,
+                                    .split_magnitude_signs = false,
+                                    .use_table_bank = true,
+                                    .use_merged_rans_streams = true},
+             LossyCoeffStreamConfig{.use_plane_max_coeff_span = false,
+                                    .adaptive_coefficient_tables = true,
+                                    .split_magnitude_signs = false,
+                                    .use_table_bank = true,
+                                    .use_table_cluster_selection = true,
+                                    .use_merged_rans_streams = true},
+             LossyCoeffStreamConfig{.use_plane_max_coeff_span = true,
+                                    .adaptive_coefficient_tables = true,
+                                    .split_magnitude_signs = true,
+                                    .use_significance_maps = true,
+                                    .use_merged_rans_streams = true},
+             LossyCoeffStreamConfig{.use_plane_max_coeff_span = true,
+                                    .adaptive_coefficient_tables = true,
+                                    .split_magnitude_signs = true,
+                                    .use_table_bank = true,
+                                    .use_significance_maps = true,
+                                    .use_merged_rans_streams = true},
+             LossyCoeffStreamConfig{.use_plane_max_coeff_span = true,
+                                    .adaptive_coefficient_tables = true,
+                                    .split_magnitude_signs = true,
+                                    .use_table_bank = true,
+                                    .elide_single_symbol_streams = true,
+                                    .use_significance_maps = true,
+                                    .use_adaptive_sign_streams = true,
+                                    .use_merged_rans_streams = true},
+             LossyCoeffStreamConfig{.use_plane_max_coeff_span = true,
+                                    .adaptive_coefficient_tables = true,
+                                    .split_magnitude_signs = true,
+                                    .use_table_bank = true,
+                                    .use_merged_rans_streams = true},
+         }) {
+        auto payload = encode_lossy_plane_payload(blocks, spans, 4, config);
+        ASSERT_TRUE(payload.has_value()) << payload.error().message;
+
+        ByteReader reader(*payload);
+        auto decoded = decode_lossy_plane_payload(reader, spans, 4, config);
+        ASSERT_TRUE(decoded.has_value()) << decoded.error().message;
+        expect_blocks_equal(*decoded, blocks);
+        EXPECT_EQ(reader.remaining(), 0u);
+    }
+}
+
+TEST(LossyCoeffStreamTest, MergedRansStreamsRoundTripChromaPayload) {
+    // #rans: sama seperti di atas, untuk payload chroma bersama (satu
+    // segmen per posisi menampung simbol Cb lalu Cr dengan tabel sama).
+    const std::array<DctBlockI16, 3> cb_blocks = {
+        make_block({{0, 3}, {1, -2}, {2, 1}}),
+        make_block({{0, -3}, {1, 2}, {3, -1}}),
+        make_block({{0, 1}})
+    };
+    const std::array<DctBlockI16, 3> cr_blocks = {
+        make_block({{0, -5}, {1, 2}, {2, -1}}),
+        make_block({{0, 5}, {1, -2}, {3, 1}}),
+        make_block({{0, -1}})
+    };
+    const std::array<uint8_t, 3> spans = {4, 4, 1};
+
+    for (const LossyCoeffStreamConfig config : {
+             LossyCoeffStreamConfig{.use_plane_max_coeff_span = false,
+                                    .adaptive_coefficient_tables = false,
+                                    .split_magnitude_signs = false,
+                                    .use_merged_rans_streams = true},
+             LossyCoeffStreamConfig{.use_plane_max_coeff_span = false,
+                                    .adaptive_coefficient_tables = true,
+                                    .split_magnitude_signs = false,
+                                    .use_merged_rans_streams = true},
+             LossyCoeffStreamConfig{.use_plane_max_coeff_span = true,
+                                    .adaptive_coefficient_tables = true,
+                                    .split_magnitude_signs = true,
+                                    .use_merged_rans_streams = true},
+             LossyCoeffStreamConfig{.use_plane_max_coeff_span = false,
+                                    .adaptive_coefficient_tables = true,
+                                    .split_magnitude_signs = false,
+                                    .use_table_bank = true,
+                                    .use_merged_rans_streams = true},
+             LossyCoeffStreamConfig{.use_plane_max_coeff_span = false,
+                                    .adaptive_coefficient_tables = true,
+                                    .split_magnitude_signs = false,
+                                    .use_table_bank = true,
+                                    .use_table_cluster_selection = true,
+                                    .use_merged_rans_streams = true},
+             LossyCoeffStreamConfig{.use_plane_max_coeff_span = true,
+                                    .adaptive_coefficient_tables = true,
+                                    .split_magnitude_signs = true,
+                                    .use_significance_maps = true,
+                                    .use_merged_rans_streams = true},
+             LossyCoeffStreamConfig{.use_plane_max_coeff_span = true,
+                                    .adaptive_coefficient_tables = true,
+                                    .split_magnitude_signs = true,
+                                    .use_table_bank = true,
+                                    .use_significance_maps = true,
+                                    .use_merged_rans_streams = true},
+             LossyCoeffStreamConfig{.use_plane_max_coeff_span = true,
+                                    .adaptive_coefficient_tables = true,
+                                    .split_magnitude_signs = true,
+                                    .use_table_bank = true,
+                                    .elide_single_symbol_streams = true,
+                                    .use_significance_maps = true,
+                                    .use_adaptive_sign_streams = true,
+                                    .use_merged_rans_streams = true},
+             LossyCoeffStreamConfig{.use_plane_max_coeff_span = true,
+                                    .adaptive_coefficient_tables = true,
+                                    .split_magnitude_signs = true,
+                                    .use_table_bank = true,
+                                    .use_merged_rans_streams = true},
+         }) {
+        auto payload = encode_lossy_chroma_payload(cb_blocks, cr_blocks, spans, 4, config);
+        ASSERT_TRUE(payload.has_value()) << payload.error().message;
+
+        ByteReader reader(*payload);
+        auto decoded = decode_lossy_chroma_payload(reader, spans, 4, config);
+        ASSERT_TRUE(decoded.has_value()) << decoded.error().message;
+        expect_blocks_equal(decoded->cb_blocks, cb_blocks);
+        expect_blocks_equal(decoded->cr_blocks, cr_blocks);
+        EXPECT_EQ(reader.remaining(), 0u);
+    }
+}
+
+TEST(LossyCoeffStreamTest, MergedRansStreamsShrinkManyPositionPayload) {
+    // #rans: 64 blok x 16 posisi aktif — 16 stream per posisi membayar
+    // 16 header + 16 flush, stream gabungan membayar 1 + 1.
+    std::array<DctBlockI16, 64> blocks{};
+    for (size_t block_index = 0; block_index < blocks.size(); ++block_index) {
+        for (int pos = 0; pos < 16; ++pos) {
+            const int v = static_cast<int>(
+                (block_index * 5 + static_cast<size_t>(pos) * 11) % 97);
+            int16_t magnitude = 0;
+            if (v >= 70 && v < 85) {
+                magnitude = 1;
+            } else if (v >= 85 && v < 93) {
+                magnitude = 2;
+            } else if (v >= 93 && v < 96) {
+                magnitude = 3;
+            } else if (v >= 96) {
+                magnitude = static_cast<int16_t>(6 + (pos % 5));
+            }
+            blocks[block_index][static_cast<size_t>(pos)] =
+                ((block_index + static_cast<size_t>(pos)) % 2 == 0)
+                    ? magnitude
+                    : static_cast<int16_t>(-magnitude);
+        }
+    }
+    const std::array<uint8_t, 64> spans = {
+        16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+        16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+        16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+        16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+    };
+
+    const LossyCoeffStreamConfig base_config{
+        .use_plane_max_coeff_span = false,
+        .adaptive_coefficient_tables = true,
+        .split_magnitude_signs = false,
+        .use_table_bank = true,
+    };
+    const LossyCoeffStreamConfig merged_config{
+        .use_plane_max_coeff_span = false,
+        .adaptive_coefficient_tables = true,
+        .split_magnitude_signs = false,
+        .use_table_bank = true,
+        .use_merged_rans_streams = true,
+    };
+
+    auto base_payload = encode_lossy_plane_payload(blocks, spans, 16, base_config);
+    ASSERT_TRUE(base_payload.has_value()) << base_payload.error().message;
+    auto merged_payload = encode_lossy_plane_payload(blocks, spans, 16, merged_config);
+    ASSERT_TRUE(merged_payload.has_value()) << merged_payload.error().message;
+
+    EXPECT_LT(merged_payload->size(), base_payload->size());
+
+    ByteReader reader(*merged_payload);
+    auto decoded = decode_lossy_plane_payload(reader, spans, 16, merged_config);
+    ASSERT_TRUE(decoded.has_value()) << decoded.error().message;
+    expect_blocks_equal(*decoded, blocks);
+    EXPECT_EQ(reader.remaining(), 0u);
+}
+
+TEST(LossyCoeffStreamTest, MergedRansStreamsRoundTripEmptyPayload) {
+    // #rans: payload tanpa satu pun simbol — stream gabungan hanya
+    // berisi flush state awal (4 B); decoder harus menerimanya.
+    const std::array<DctBlockI16, 3> blocks = {DctBlockI16{}, DctBlockI16{}, DctBlockI16{}};
+    const std::array<uint8_t, 3> spans = {0, 0, 0};
+
+    for (const LossyCoeffStreamConfig config : {
+             LossyCoeffStreamConfig{.use_plane_max_coeff_span = false,
+                                    .adaptive_coefficient_tables = true,
+                                    .split_magnitude_signs = false,
+                                    .use_merged_rans_streams = true},
+             LossyCoeffStreamConfig{.use_plane_max_coeff_span = true,
+                                    .adaptive_coefficient_tables = true,
+                                    .split_magnitude_signs = true,
+                                    .use_table_bank = true,
+                                    .use_significance_maps = true,
+                                    .use_merged_rans_streams = true},
+         }) {
+        auto payload = encode_lossy_plane_payload(blocks, spans, 0, config);
+        ASSERT_TRUE(payload.has_value()) << payload.error().message;
+
+        ByteReader reader(*payload);
+        auto decoded = decode_lossy_plane_payload(reader, spans, 0, config);
+        ASSERT_TRUE(decoded.has_value()) << decoded.error().message;
+        expect_blocks_equal(*decoded, blocks);
+        EXPECT_EQ(reader.remaining(), 0u);
+    }
+}
+
+TEST(LossyCoeffStreamTest, MergedRansStreamsRoundTripSingleSymbolPayload) {
+    // #rans: tabel single-symbol dengan elision aktif — di V12 elision
+    // TIDAK berlaku (simbol dikode ~0 bit di stream gabungan); nilai
+    // harus kembali persis, termasuk tandanya.
+    const std::array<DctBlockI16, 5> blocks = {
+        make_block({{0, 3}, {1, -2}}),
+        make_block({{0, -3}, {1, 2}}),
+        make_block({{0, 3}, {1, -2}}),
+        make_block({{0, -3}, {1, 2}}),
+        make_block({{0, 3}, {1, -2}})
+    };
+    const std::array<uint8_t, 5> spans = {2, 2, 2, 2, 2};
+
+    const LossyCoeffStreamConfig merged_config{
+        .use_plane_max_coeff_span = false,
+        .adaptive_coefficient_tables = true,
+        .split_magnitude_signs = true,
+        .elide_single_symbol_streams = true,
+        .use_merged_rans_streams = true,
+    };
+
+    auto payload = encode_lossy_plane_payload(blocks, spans, 2, merged_config);
+    ASSERT_TRUE(payload.has_value()) << payload.error().message;
+
+    ByteReader reader(*payload);
+    auto decoded = decode_lossy_plane_payload(reader, spans, 2, merged_config);
+    ASSERT_TRUE(decoded.has_value()) << decoded.error().message;
+    expect_blocks_equal(*decoded, blocks);
+    EXPECT_EQ(reader.remaining(), 0u);
+}
+
 TEST(LossyCoeffStreamTest, SharedChromaPayloadShrinksWhenPlanesShareStatistics) {
     const std::array<DctBlockI16, 8> cb_blocks = {
         make_block({{0, 4}, {1, 1}, {2, -1}}),

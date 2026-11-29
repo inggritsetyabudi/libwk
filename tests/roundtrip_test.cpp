@@ -176,6 +176,7 @@ struct LossyTileSyntaxInfo {
     bool elide_single_symbol_streams = false;
     bool coefficient_significance_maps = false;
     bool adaptive_coefficient_signs = false;
+    bool merged_rans_streams = false;
 };
 
 Result<LossyTileSyntaxInfo> parse_lossy_tile_syntax(std::span<const uint8_t> payload) {
@@ -188,11 +189,13 @@ Result<LossyTileSyntaxInfo> parse_lossy_tile_syntax(std::span<const uint8_t> pay
     info.stream_offset = kLossySyntaxBaseOffset + kLayoutTagBytes;
     if (info.layout_tag == kLossyTileLayoutTagV6 || info.layout_tag == kLossyTileLayoutTagV7 ||
         info.layout_tag == kLossyTileLayoutTagV8 || info.layout_tag == kLossyTileLayoutTagV9 ||
-        info.layout_tag == kLossyTileLayoutTagV10 || info.layout_tag == kLossyTileLayoutTagV11) {
+        info.layout_tag == kLossyTileLayoutTagV10 || info.layout_tag == kLossyTileLayoutTagV11 ||
+        info.layout_tag == kLossyTileLayoutTagV12) {
         if (payload.size() <= info.stream_offset) {
             return std::unexpected(Error{ErrorCode::TruncatedInput, "lossy payload is missing syntax flags"});
         }
         info.syntax_flags = payload[info.stream_offset++];
+        info.merged_rans_streams = info.layout_tag == kLossyTileLayoutTagV12;
         info.adaptive_spans =
             (info.syntax_flags & kLossyTileSyntaxFlagAdaptiveSpanStreams) != 0;
         info.plane_extents =
@@ -211,8 +214,8 @@ Result<LossyTileSyntaxInfo> parse_lossy_tile_syntax(std::span<const uint8_t> pay
             (info.syntax_flags & kLossyTileSyntaxFlagAdaptiveCoefficientSigns) != 0;
         if (info.layout_tag == kLossyTileLayoutTagV7 || info.layout_tag == kLossyTileLayoutTagV8 ||
             info.layout_tag == kLossyTileLayoutTagV9 || info.layout_tag == kLossyTileLayoutTagV10 ||
-            info.layout_tag == kLossyTileLayoutTagV11) {
-            // V7/V8/V9/V10/V11 carry two sparse quant-scale streams (luma,
+            info.layout_tag == kLossyTileLayoutTagV11 || info.layout_tag == kLossyTileLayoutTagV12) {
+            // V7/V8/V9/V10/V11/V12 carry two sparse quant-scale streams (luma,
             // then chroma) after the flags byte: count u16, then count
             // entries of (block_index u16, scale_index u8). Skip both
             // so stream_offset lands on the mode streams.
@@ -227,12 +230,12 @@ Result<LossyTileSyntaxInfo> parse_lossy_tile_syntax(std::span<const uint8_t> pay
                 }
             }
             if (info.layout_tag == kLossyTileLayoutTagV9 || info.layout_tag == kLossyTileLayoutTagV10 ||
-                info.layout_tag == kLossyTileLayoutTagV11) {
-                // V9/V10/V11 carry the superblock quant map after the
+                info.layout_tag == kLossyTileLayoutTagV11 || info.layout_tag == kLossyTileLayoutTagV12) {
+                // V9/V10/V11/V12 carry the superblock quant map after the
                 // scale streams: count u16, then count entries of
                 // (superblock_index u16, scale_index u8). Skip it so
                 // stream_offset lands on the mode streams. The map may
-                // be empty (count 0) in V10/V11.
+                // be empty (count 0) in V10/V11/V12.
                 if (payload.size() - info.stream_offset < sizeof(uint16_t)) {
                     return std::unexpected(Error{ErrorCode::TruncatedInput, "lossy payload is missing a V9/V10 superblock map"});
                 }
@@ -730,10 +733,14 @@ TEST(RoundtripTest, SeedBoostFixesRampAtQ50) {
                          (static_cast<uint32_t>(payload[274]) << 8) |
                          (static_cast<uint32_t>(payload[275]) << 16) |
                          (static_cast<uint32_t>(payload[276]) << 24);
-    // Seed boost is a scale-stream feature: V7 or V8 (V8 is V7 plus
-    // rANS modes/spans). Either tag proves the scale streams are there.
-    EXPECT_TRUE(tag == kLossyTileLayoutTagV7 || tag == kLossyTileLayoutTagV8)
-        << "seed boost must emit V7 or V8 (tag=" << tag << ")";
+    // Seed boost is a scale-stream feature: V7, V8, V9, V10, V11 or
+    // V12 (V8 is V7 plus rANS modes/spans; V12 adds the merged
+    // coefficient streams). Any of these tags proves the scale
+    // streams are there.
+    EXPECT_TRUE(tag == kLossyTileLayoutTagV7 || tag == kLossyTileLayoutTagV8 ||
+                tag == kLossyTileLayoutTagV9 || tag == kLossyTileLayoutTagV10 ||
+                tag == kLossyTileLayoutTagV11 || tag == kLossyTileLayoutTagV12)
+        << "seed boost must emit V7, V8, V9, V10, V11 or V12 (tag=" << tag << ")";
 
     const uint8_t* drow = decoded->row(128);
     bool seen[256] = {};
@@ -989,7 +996,8 @@ TEST(RoundtripTest, CoefficientSignCorruptionRejected) {
     EncoderConfig config;
     config.quality = 85.0f;
     config.subsampling = Subsampling::YUV444;
-    // Fixture needs 444 chroma (packed modes, 64 chroma blocks).
+    // Fixture needs 444 chroma (64 chroma blocks). The tile now
+    // encodes as V12, so the modes and spans are rANS-coded.
     config.adaptive_chroma_subsampling = false;
 
     auto encoded = encode(image, config);
@@ -1009,18 +1017,32 @@ TEST(RoundtripTest, CoefficientSignCorruptionRejected) {
     ByteReader reader(std::span<const uint8_t>(payload.data() + syntax->stream_offset,
                                                payload.size() - syntax->stream_offset));
 
-    auto y_modes = read_packed_prediction_modes(reader, y_blocks, "luma");
+    // V12 (like V8–V11) always carries rANS modes/spans; the packed
+    // readers only apply to V6/V7 tiles.
+    const bool rans_modes_spans = syntax->layout_tag == kLossyTileLayoutTagV8 ||
+                                  syntax->layout_tag == kLossyTileLayoutTagV9 ||
+                                  syntax->layout_tag == kLossyTileLayoutTagV10 ||
+                                  syntax->layout_tag == kLossyTileLayoutTagV11 ||
+                                  syntax->layout_tag == kLossyTileLayoutTagV12;
+    auto y_modes = rans_modes_spans ? read_rans_prediction_modes(reader, y_blocks, "luma")
+                                    : read_packed_prediction_modes(reader, y_blocks, "luma");
     ASSERT_TRUE(y_modes.has_value()) << y_modes.error().message;
-    auto chroma_modes = read_packed_prediction_modes(reader, chroma_blocks, "chroma");
+    auto chroma_modes = rans_modes_spans
+        ? read_rans_prediction_modes(reader, chroma_blocks, "chroma")
+        : read_packed_prediction_modes(reader, chroma_blocks, "chroma");
     ASSERT_TRUE(chroma_modes.has_value()) << chroma_modes.error().message;
 
-    auto y_spans = syntax->adaptive_spans
-        ? read_adaptive_coefficient_spans(reader, y_blocks, "luma")
-        : read_packed_coefficient_spans(reader, y_blocks, "luma");
+    auto y_spans = rans_modes_spans
+        ? read_rans_coefficient_spans(reader, y_blocks, "luma")
+        : (syntax->adaptive_spans
+               ? read_adaptive_coefficient_spans(reader, y_blocks, "luma")
+               : read_packed_coefficient_spans(reader, y_blocks, "luma"));
     ASSERT_TRUE(y_spans.has_value()) << y_spans.error().message;
-    auto chroma_spans = syntax->adaptive_spans
-        ? read_adaptive_coefficient_spans(reader, chroma_blocks, "chroma")
-        : read_packed_coefficient_spans(reader, chroma_blocks, "chroma");
+    auto chroma_spans = rans_modes_spans
+        ? read_rans_coefficient_spans(reader, chroma_blocks, "chroma")
+        : (syntax->adaptive_spans
+               ? read_adaptive_coefficient_spans(reader, chroma_blocks, "chroma")
+               : read_packed_coefficient_spans(reader, chroma_blocks, "chroma"));
     ASSERT_TRUE(chroma_spans.has_value()) << chroma_spans.error().message;
 
     uint8_t y_extent = 64;
@@ -1067,6 +1089,87 @@ TEST(RoundtripTest, CoefficientSignCorruptionRejected) {
         y_tables.reserve(y_extent);
     }
     bool corrupted = false;
+    if (syntax->merged_rans_streams) {
+        // V12: all tables first, then presence bytes per position,
+        // one u32 + the merged stream, then sign bytes per position.
+        // Decode the merged stream segment by segment to count the
+        // non-zero magnitudes per position, then corrupt the padding
+        // bit of the first RawPacked sign stream whose count is not
+        // a multiple of 8. V12 never elides single-symbol streams,
+        // so every position's symbols are in the merged stream.
+        if (!syntax->coefficient_table_bank) {
+            y_tables.reserve(y_extent);
+            for (size_t coeff_index = 0; coeff_index < y_extent; ++coeff_index) {
+                auto table_read = read_coefficient_table(reader, 1025, "lossy", 1024, true);
+                ASSERT_TRUE(table_read.has_value()) << table_read.error().message;
+                y_tables.push_back(std::move(*table_read));
+            }
+        }
+        std::vector<std::vector<uint8_t>> presences(y_extent);
+        for (size_t coeff_index = 0; coeff_index < y_extent; ++coeff_index) {
+            const size_t active_blocks = static_cast<size_t>(std::count_if(
+                y_spans->begin(), y_spans->end(),
+                [&](uint8_t span_value) { return span_value > coeff_index; }));
+            if (active_blocks == 0) {
+                continue;
+            }
+            if (significance_flags[coeff_index] != 0) {
+                auto presence = read_adaptive_coefficient_presence(reader, active_blocks, "lossy");
+                ASSERT_TRUE(presence.has_value()) << presence.error().message;
+                presences[coeff_index] = std::move(*presence);
+            }
+        }
+        auto merged_size = reader.read_u32();
+        ASSERT_TRUE(merged_size.has_value()) << merged_size.error().message;
+        auto merged_bytes = reader.read_bytes(*merged_size);
+        ASSERT_TRUE(merged_bytes.has_value()) << merged_bytes.error().message;
+        RansDecoder<RANS_PRECISION_BITS> merged_decoder;
+        merged_decoder.init(merged_bytes->data(), merged_bytes->size());
+        ASSERT_TRUE(merged_decoder.ok());
+        std::vector<size_t> nonzero_counts(y_extent, 0);
+        for (size_t coeff_index = 0; coeff_index < y_extent; ++coeff_index) {
+            const size_t active_blocks = static_cast<size_t>(std::count_if(
+                y_spans->begin(), y_spans->end(),
+                [&](uint8_t span_value) { return span_value > coeff_index; }));
+            if (active_blocks == 0) {
+                continue;
+            }
+            const size_t to_decode = significance_flags[coeff_index] != 0
+                ? static_cast<size_t>(std::count(presences[coeff_index].begin(),
+                                                 presences[coeff_index].end(),
+                                                 static_cast<uint8_t>(1)))
+                : active_blocks;
+            size_t nonzero = 0;
+            for (size_t symbol_index = 0; symbol_index < to_decode; ++symbol_index) {
+                const int symbol = merged_decoder.decode(y_tables[coeff_index]);
+                ASSERT_TRUE(merged_decoder.ok());
+                nonzero += symbol != 0 ? 1u : 0u;
+            }
+            nonzero_counts[coeff_index] = nonzero;
+        }
+        // Sign bytes follow the merged stream, per position in order.
+        size_t sign_base = syntax->stream_offset + reader.position();
+        for (size_t coeff_index = 0; coeff_index < y_extent; ++coeff_index) {
+            const size_t nonzero = nonzero_counts[coeff_index];
+            if (nonzero == 0) {
+                continue;
+            }
+            if (sign_modes[coeff_index] == kCoefficientSignModeRawPacked) {
+                const size_t sign_bytes = packed_coefficient_sign_bytes(nonzero);
+                if (nonzero % 8u != 0u) {
+                    const size_t sign_offset = sign_base + sign_bytes - 1;
+                    ASSERT_GT(payload.size(), sign_offset);
+                    payload[sign_offset] |= 0x80;
+                    corrupted = true;
+                    break;
+                }
+                sign_base += sign_bytes;
+            } else {
+                ASSERT_TRUE(sign_modes[coeff_index] == kCoefficientSignModeAllPositive ||
+                            sign_modes[coeff_index] == kCoefficientSignModeAllNegative);
+            }
+        }
+    } else {
     for (size_t coeff_index = 0; coeff_index < y_extent; ++coeff_index) {
         const size_t active_blocks = std::count_if(
             y_spans->begin(), y_spans->end(),
@@ -1139,6 +1242,7 @@ TEST(RoundtripTest, CoefficientSignCorruptionRejected) {
             ASSERT_TRUE(sign_modes[coeff_index] == kCoefficientSignModeAllPositive ||
                         sign_modes[coeff_index] == kCoefficientSignModeAllNegative);
         }
+    }
     }
 
     ASSERT_TRUE(corrupted);
@@ -2078,8 +2182,9 @@ TEST(RoundtripTest, V7OnlyWhenPlanarOrScaleUsed) {
 
     // A smooth gradient uses planar and must be V7 or V8 -- and the tag
     // must be truthful: a planar mode is actually in the mode stream.
-    // (V9/V10 are also accepted: V9 when the superblock map is
-    // nontrivial, V10 when CCLM is selected for the chroma.)
+    // (V9/V10/V11/V12 are also accepted: V9 when the superblock map is
+    // nontrivial, V10 when CCLM is selected for the chroma, V12 when
+    // the merged coefficient streams win.)
     Image gradient = make_rgb_gradient(64, 64);
     auto encoded = encode(gradient, config);
     ASSERT_TRUE(encoded.has_value()) << encoded.error().message;
@@ -2093,14 +2198,16 @@ TEST(RoundtripTest, V7OnlyWhenPlanarOrScaleUsed) {
                          (static_cast<uint32_t>(payload[275]) << 16) |
                          (static_cast<uint32_t>(payload[276]) << 24);
     ASSERT_TRUE(tag == kLossyTileLayoutTagV7 || tag == kLossyTileLayoutTagV8 ||
-                tag == kLossyTileLayoutTagV9 || tag == kLossyTileLayoutTagV10)
-        << "gradient must use V7, V8, V9 or V10";
+                tag == kLossyTileLayoutTagV9 || tag == kLossyTileLayoutTagV10 ||
+                tag == kLossyTileLayoutTagV11 || tag == kLossyTileLayoutTagV12)
+        << "gradient must use V7, V8, V9, V10, V11 or V12";
     auto syntax = parse_lossy_tile_syntax(payload);
     ASSERT_TRUE(syntax.has_value()) << syntax.error().message;
     ByteReader reader(std::span<const uint8_t>(payload.data() + syntax->stream_offset,
                                                payload.size() - syntax->stream_offset));
     const bool rans_modes = tag == kLossyTileLayoutTagV8 || tag == kLossyTileLayoutTagV9 ||
-                            tag == kLossyTileLayoutTagV10;
+                            tag == kLossyTileLayoutTagV10 || tag == kLossyTileLayoutTagV11 ||
+                            tag == kLossyTileLayoutTagV12;
     auto y_modes = rans_modes
         ? read_rans_prediction_modes(reader, 64, "luma")
         : read_packed_prediction_modes(reader, 64, "luma");
@@ -2720,24 +2827,26 @@ TEST(RoundtripTest, AdaptiveChromaSubsamplingMixedRoundtrip) {
     ASSERT_TRUE(file.has_value()) << file.error().message;
     ASSERT_EQ(file->tile_chunks.size(), 2u);
 
-    // Tile 0 (flat chroma) must be V11 with the 420 flag; tile 1
+    // Tile 0 (flat chroma) must be V11 or V12 with the 420 flag
+    // (V12 when the merged coefficient streams win); tile 1
     // (busy chroma) must stay a legacy layout (444).
-    int v11_count = 0;
+    int subsampled_count = 0;
     for (const auto& chunk : file->tile_chunks) {
         const uint16_t tile_x = read_le16(chunk.payload.data());
         auto syntax = parse_lossy_tile_syntax(chunk.payload);
         ASSERT_TRUE(syntax.has_value()) << syntax.error().message;
         const uint8_t layer_flags = chunk.payload[4];
-        if (syntax->layout_tag == kLossyTileLayoutTagV11) {
-            ++v11_count;
-            EXPECT_EQ(tile_x, 0u) << "only the flat-chroma tile may be V11";
-            EXPECT_NE(layer_flags & TILE_CHROMA_420, 0u) << "V11 420 tile must carry the flag";
+        if (syntax->layout_tag == kLossyTileLayoutTagV11 ||
+            syntax->layout_tag == kLossyTileLayoutTagV12) {
+            ++subsampled_count;
+            EXPECT_EQ(tile_x, 0u) << "only the flat-chroma tile may be V11/V12";
+            EXPECT_NE(layer_flags & TILE_CHROMA_420, 0u) << "V11/V12 420 tile must carry the flag";
         } else {
             EXPECT_EQ(tile_x, 1u) << "the busy-chroma tile must stay legacy";
             EXPECT_EQ(layer_flags & TILE_CHROMA_420, 0u);
         }
     }
-    EXPECT_EQ(v11_count, 1);
+    EXPECT_EQ(subsampled_count, 1);
 
     auto decoded = decode(*encoded);
     ASSERT_TRUE(decoded.has_value()) << decoded.error().message;
@@ -2756,6 +2865,37 @@ TEST(RoundtripTest, AdaptiveChromaSubsamplingMixedRoundtrip) {
     auto metrics = wk::metrics::compare_images(*decoded444, *decoded);
     ASSERT_TRUE(metrics.has_value()) << "metrics compare failed: " << metrics.error().message;
     EXPECT_GT(metrics->psnr, 45.0) << "mixed decode diverged from 444 decode: PSNR " << metrics->psnr;
+}
+
+TEST(RoundtripTest, MergedRansStreamsTileLayoutV12) {
+    const std::filesystem::path photo = sample_photo_path();
+    if (!std::filesystem::exists(photo)) {
+        GTEST_SKIP() << "Sample photo not found: " << photo.string();
+    }
+    auto source = wk::io::load_image_file(photo.string());
+    ASSERT_TRUE(source.has_value()) << source.error().message;
+
+    EncoderConfig config;
+    config.quality = 75.0f;
+    auto encoded = encode(*source, config);
+    ASSERT_TRUE(encoded.has_value()) << encoded.error().message;
+
+    auto file = parse_container(*encoded);
+    ASSERT_TRUE(file.has_value()) << file.error().message;
+    ASSERT_EQ(file->tile_chunks.size(), 1u);
+
+    auto syntax = parse_lossy_tile_syntax(file->tile_chunks.front().payload);
+    ASSERT_TRUE(syntax.has_value()) << syntax.error().message;
+    EXPECT_EQ(syntax->layout_tag, kLossyTileLayoutTagV12)
+        << "photo tile must take the merged-rANS layout at q75";
+    EXPECT_TRUE(syntax->merged_rans_streams);
+
+    auto decoded = decode(*encoded);
+    ASSERT_TRUE(decoded.has_value()) << decoded.error().message;
+    auto metrics = wk::metrics::compare_images(*source, *decoded);
+    ASSERT_TRUE(metrics.has_value()) << "metrics compare failed: " << metrics.error().message;
+    EXPECT_GT(metrics->psnr, 30.0) << "V12 decode diverged from source: PSNR " << metrics->psnr;
+    EXPECT_GT(metrics->ssim, 0.90) << "V12 decode diverged from source: SSIM " << metrics->ssim;
 }
 
 TEST(RoundtripTest, AdaptiveChromaSubsamplingAll444StaysLegacy) {
@@ -2805,8 +2945,8 @@ TEST(RoundtripTest, AdaptiveChromaSubsamplingImageWide420Unaffected) {
 }
 
 TEST(RoundtripTest, V11FlagMismatchRejected) {
-    // Clear the TILE_CHROMA_420 flag on a V11 420 tile: the flag then
-    // says 444 while the block counts say 420. The decoder must
+    // Clear the TILE_CHROMA_420 flag on a V11/V12 420 tile: the flag
+    // then says 444 while the block counts say 420. The decoder must
     // reject the tile instead of guessing.
     Image image = make_mixed_chroma_tiles(64);
     EncoderConfig config;
@@ -2823,15 +2963,16 @@ TEST(RoundtripTest, V11FlagMismatchRejected) {
     for (auto& chunk : file->tile_chunks) {
         auto syntax = parse_lossy_tile_syntax(chunk.payload);
         ASSERT_TRUE(syntax.has_value()) << syntax.error().message;
-        if (syntax->layout_tag == kLossyTileLayoutTagV11) {
+        if (syntax->layout_tag == kLossyTileLayoutTagV11 ||
+            syntax->layout_tag == kLossyTileLayoutTagV12) {
             chunk.payload[4] &= static_cast<uint8_t>(~TILE_CHROMA_420);
             cleared = true;
         }
     }
-    ASSERT_TRUE(cleared) << "test image must contain a V11 tile";
+    ASSERT_TRUE(cleared) << "test image must contain a V11 or V12 tile";
     auto broken = write_container(*file);
     auto decoded = decode(*broken);
-    EXPECT_FALSE(decoded.has_value()) << "V11 flag/block-count mismatch must be rejected";
+    EXPECT_FALSE(decoded.has_value()) << "V11/V12 flag/block-count mismatch must be rejected";
 }
 
 TEST(RoundtripTest, UnknownLossyLayoutTagRejected) {
@@ -2848,11 +2989,13 @@ TEST(RoundtripTest, UnknownLossyLayoutTagRejected) {
 
     auto& payload = file->tile_chunks[0].payload;
     ASSERT_GE(payload.size(), kLossySyntaxBaseOffset + kLayoutTagBytes);
-    // 0x3c4d4843 in little-endian.
+    // 0x3d4d4843 in little-endian: the next tag after V12, unknown
+    // to this decoder. (V12 itself, 0x3c4d4843, was the unknown tag
+    // used here before the merged-streams layout claimed it.)
     payload[kLossySyntaxBaseOffset + 0] = 0x43;
     payload[kLossySyntaxBaseOffset + 1] = 0x48;
     payload[kLossySyntaxBaseOffset + 2] = 0x4d;
-    payload[kLossySyntaxBaseOffset + 3] = 0x3c;
+    payload[kLossySyntaxBaseOffset + 3] = 0x3d;
 
     auto broken = write_container(*file);
     auto decoded = decode(*broken);
