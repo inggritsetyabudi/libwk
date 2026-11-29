@@ -17,6 +17,7 @@
 #include "container.h"
 #include "control_field.h"
 #include "colorspace.h"
+#include "decoder_internal.h"
 #include "lossless.h"
 #include "lossy_tile_encode.h"
 #include "threading.h"
@@ -617,15 +618,90 @@ Result<std::vector<uint8_t>> encode_with_stats(const Image& image, const Encoder
 // inter-frame reference: every frame's tiles are encoded
 // independently by encode_image_tiles, exactly as if the frame's
 // rectangle were a still. The container is one FHDR (ANIMATED flag)
+// Inter-frame tile reuse decision (SPEC Section 4.5, canvas
+// definition): a frame tile may be replaced by a REFR entry pointing
+// at a canvas tile position whose RGBA pixels are bit-identical to
+// the frame tile's RECONSTRUCTED pixels — never the source pixels
+// (on lossy the quantisation error makes source pixels almost never
+// match the canvas, which holds reconstructions; matching sources
+// would also change PSNR against the v1 baseline, while matching
+// reconstructions is bit-exact by construction). Same position first,
+// then the other canvas positions in row-major order. Returned in
+// ascending tile_index order. #anim #refr #fase9
+[[nodiscard]] static std::vector<RefrEntry> decide_frame_refs(
+    const Image& recon, const Image& canvas_before, const AnimFrame& frame,
+    uint32_t canvas_w, uint32_t canvas_h, uint32_t tile_size) {
+    const uint32_t tx0 = frame.rect_x / tile_size;
+    const uint32_t ty0 = frame.rect_y / tile_size;
+    const uint32_t tx1 = (static_cast<uint32_t>(frame.rect_x) + frame.rect_w - 1) / tile_size;
+    const uint32_t ty1 = (static_cast<uint32_t>(frame.rect_y) + frame.rect_h - 1) / tile_size;
+    const uint32_t rect_tiles_x = tx1 - tx0 + 1;
+    const uint32_t canvas_tiles_x = (canvas_w + tile_size - 1) / tile_size;
+    const uint32_t canvas_tiles_y = (canvas_h + tile_size - 1) / tile_size;
+    const size_t bpp = recon.bytes_per_pixel();
+    std::vector<RefrEntry> refs;
+    for (uint32_t ty = ty0; ty <= ty1; ++ty) {
+        for (uint32_t tx = tx0; tx <= tx1; ++tx) {
+            const uint32_t tile_index = (ty - ty0) * rect_tiles_x + (tx - tx0);
+            // A REFR entry carries tile_index as u16: a grid past
+            // 65,535 tiles cannot address its tail, so those tiles
+            // simply stay owned.
+            if (tile_index > 0xFFFFu) continue;
+            const uint32_t tw = std::min(tile_size, static_cast<uint32_t>(frame.rect_x) +
+                                                         frame.rect_w - tx * tile_size);
+            const uint32_t th = std::min(tile_size, static_cast<uint32_t>(frame.rect_y) +
+                                                         frame.rect_h - ty * tile_size);
+            const auto matches = [&](uint32_t sx, uint32_t sy) {
+                if (std::min(tile_size, canvas_w - sx * tile_size) != tw ||
+                    std::min(tile_size, canvas_h - sy * tile_size) != th) {
+                    return false;
+                }
+                for (uint32_t y = 0; y < th; ++y) {
+                    const uint8_t* a = recon.row((ty - ty0) * tile_size + y) +
+                                       static_cast<size_t>((tx - tx0) * tile_size) * bpp;
+                    const uint8_t* b = canvas_before.row(sy * tile_size + y) +
+                                       static_cast<size_t>(sx * tile_size) * bpp;
+                    if (std::memcmp(a, b, static_cast<size_t>(tw) * bpp) != 0) return false;
+                }
+                return true;
+            };
+            if (matches(tx, ty)) {
+                refs.push_back(RefrEntry{static_cast<uint16_t>(tile_index),
+                                         static_cast<uint16_t>(tx),
+                                         static_cast<uint16_t>(ty)});
+                continue;
+            }
+            bool found = false;
+            for (uint32_t sy = 0; sy < canvas_tiles_y && !found; ++sy) {
+                for (uint32_t sx = 0; sx < canvas_tiles_x && !found; ++sx) {
+                    if (sx == tx && sy == ty) continue;
+                    if (matches(sx, sy)) {
+                        refs.push_back(RefrEntry{static_cast<uint16_t>(tile_index),
+                                                 static_cast<uint16_t>(sx),
+                                                 static_cast<uint16_t>(sy)});
+                        found = true;
+                    }
+                }
+            }
+        }
+    }
+    return refs;
+}
+
 // + one ANIM chunk + the frames' TILE chunks in order, so tile_offset
 // is the running TILE-chunk index. No META chunk: the still's
 // quality-score META is a per-still mean, which has no defined
 // meaning across frames. #anim #fase9
-Result<std::vector<uint8_t>> encode_animation_impl(const EncoderConfig& config) {
+Result<std::vector<uint8_t>> encode_animation_at_tile_size(const EncoderConfig& config,
+                                                           uint8_t tile_size_log2) {
     const auto& frames = config.animation.frames;
     if (frames.empty()) {
         return std::unexpected(Error{ErrorCode::InvalidParameter,
             "animation has no frames"});
+    }
+    if (tile_size_log2 < 6 || tile_size_log2 > 10) {
+        return std::unexpected(Error{ErrorCode::InvalidParameter,
+            "tile size must be 64..1024 px (log2 6..10)"});
     }
 
     // The decoder rejects CICP values the converter does not implement
@@ -688,11 +764,7 @@ Result<std::vector<uint8_t>> encode_animation_impl(const EncoderConfig& config) 
         if (max_fall == 0) max_fall = computed.max_fall;
     }
 
-    auto tile_size_log2 = resolve_tile_size_log2(config);
-    if (!tile_size_log2) {
-        return std::unexpected(tile_size_log2.error());
-    }
-    const uint32_t tile_size = 1u << *tile_size_log2;
+    const uint32_t tile_size = 1u << tile_size_log2;
 
     FrameHeader fhdr;
     fhdr.width = canvas_w;
@@ -703,7 +775,7 @@ Result<std::vector<uint8_t>> encode_animation_impl(const EncoderConfig& config) 
     fhdr.cicp_matrix = config.cicp.matrix;
     fhdr.max_cll = max_cll;
     fhdr.max_fall = max_fall;
-    fhdr.tile_size_log2 = *tile_size_log2;
+    fhdr.tile_size_log2 = tile_size_log2;
 
     fhdr.flags = 0;
     if (config.lossless) fhdr.flags |= wk::FHDR_FLAG_LOSSLESS;
@@ -723,6 +795,18 @@ Result<std::vector<uint8_t>> encode_animation_impl(const EncoderConfig& config) 
     anim.frame_count = static_cast<uint32_t>(frames.size());
     anim.loop_count = config.animation.loop_count;
     anim.background_rgba = config.animation.background_rgba;
+
+    // The closed-loop simulation below (animation_canvas_before +
+    // decode_frame_pixels) reads file.animation and file.refr, so both
+    // are kept in step with the loop: frame k is visible as soon as
+    // its chunks are appended, and its references as soon as they are
+    // decided. RefrMap starts all-empty; at the end it is dropped
+    // entirely when no frame reused anything, keeping the file
+    // byte-identical to the Slice 3 (v1) form.
+    RefrMap refr;
+    refr.frames.resize(frames.size());
+    file.animation = anim;
+    file.refr = refr;
 
     for (size_t k = 0; k < frames.size(); ++k) {
         const AnimFrameInput& input = frames[k];
@@ -766,7 +850,7 @@ Result<std::vector<uint8_t>> encode_animation_impl(const EncoderConfig& config) 
         const bool is_full_canvas =
             rect_x == 0 && rect_y == 0 && rect_w == canvas_w && rect_h == canvas_h;
         auto frame_tiles = encode_image_tiles(
-            image, config, *tile_size_log2, rect_x / tile_size, rect_y / tile_size,
+            image, config, tile_size_log2, rect_x / tile_size, rect_y / tile_size,
             /*allow_single_tile_at_origin=*/is_full_canvas,
             /*allow_palette=*/false);
         if (!frame_tiles) return std::unexpected(frame_tiles.error());
@@ -781,14 +865,108 @@ Result<std::vector<uint8_t>> encode_animation_impl(const EncoderConfig& config) 
         frame.rect_h = static_cast<uint16_t>(rect_h);
         frame.tile_offset = static_cast<uint32_t>(file.tile_chunks.size());
         anim.frames.push_back(frame);
+        file.animation = anim;
 
         for (auto& chunk : frame_tiles->chunks) {
             file.tile_chunks.push_back(std::move(chunk));
         }
+
+        // Inter-frame tile reuse (SPEC Section 4.5, canvas
+        // definition): compare the frame's RECONSTRUCTED pixels
+        // against the decoder canvas before this frame — the same
+        // compositing code the decoder runs (animation_canvas_before),
+        // so the simulation cannot drift from the decoder, including
+        // the OVER rounding and the post-disposal canvas state.
+        // Frame 0 has no canvas before it to reuse from.
+        if (k > 0 && !config.animation.disable_interframe_reuse) {
+            auto canvas_before = animation_canvas_before(file, static_cast<uint32_t>(k));
+            if (!canvas_before) return std::unexpected(canvas_before.error());
+            auto recon = decode_frame_pixels(file, static_cast<uint32_t>(k));
+            if (!recon) return std::unexpected(recon.error());
+            auto refs = decide_frame_refs(*recon, *canvas_before, anim.frames[k],
+                                          canvas_w, canvas_h, tile_size);
+            // Lossless single-tile guard (SPEC Section 4.4): a
+            // lossless frame that owns exactly one TILE at (0, 0) and
+            // has any references is rejected by validation (a single
+            // (0, 0) tile reads as the whole frame), so never leave
+            // that state — drop the first reference, keeping one more
+            // tile owned instead.
+            const uint32_t gtx0 = frame.rect_x / tile_size;
+            const uint32_t gty0 = frame.rect_y / tile_size;
+            const uint32_t grtx =
+                (frame.rect_x + frame.rect_w - 1) / tile_size - gtx0 + 1;
+            const uint32_t grty =
+                (frame.rect_y + frame.rect_h - 1) / tile_size - gty0 + 1;
+            const size_t tile_count = static_cast<size_t>(grtx) * grty;
+            if (config.lossless && !refs.empty() && refs.size() + 1 == tile_count) {
+                size_t owned_idx = tile_count;
+                size_t r = 0;
+                for (size_t i = 0; i < tile_count; ++i) {
+                    if (r < refs.size() &&
+                        static_cast<size_t>(refs[r].tile_index) == i) {
+                        ++r;
+                        continue;
+                    }
+                    owned_idx = i;
+                    break;
+                }
+                if (owned_idx < tile_count) {
+                    const uint32_t otx = gtx0 + static_cast<uint32_t>(owned_idx % grtx);
+                    const uint32_t oty = gty0 + static_cast<uint32_t>(owned_idx / grtx);
+                    if (otx == 0 && oty == 0) refs.erase(refs.begin());
+                }
+            }
+            if (!refs.empty()) {
+                // Remove the reused chunks from the frame's tail run,
+                // in descending tile_index order so earlier indices
+                // stay valid. tile_offset itself does not move, so
+                // every frame's run stays [offset, next offset).
+                for (auto it = refs.rbegin(); it != refs.rend(); ++it) {
+                    file.tile_chunks.erase(
+                        file.tile_chunks.begin() +
+                        static_cast<std::ptrdiff_t>(anim.frames[k].tile_offset +
+                                                    it->tile_index));
+                }
+                refr.frames[k] = refs;
+                file.refr = refr;
+            }
+        }
     }
 
     file.animation = std::move(anim);
+    bool any_refs = false;
+    for (const auto& f : refr.frames) {
+        if (!f.empty()) {
+            any_refs = true;
+            break;
+        }
+    }
+    if (any_refs) {
+        file.refr = std::move(refr);
+        file.header.flags |= wk::FHDR_FLAG_HAS_INTERFRAME_REF;
+    } else {
+        file.refr = std::nullopt;
+    }
     return write_container(file);
+}
+
+// Tile size selection (design Section 2.4): an explicit
+// tile_size_log2 is honoured as-is; auto (0) encodes at 256 and 1024
+// and keeps the smaller file, breaking ties towards the mode default
+// (lossless 256, lossy 1024). Encode time is not a cost here (23 Nov
+// principle: time is traded for quality, speed comes later via SIMD).
+Result<std::vector<uint8_t>> encode_animation_impl(const EncoderConfig& config) {
+    if (config.tile_size_log2 != 0) {
+        return encode_animation_at_tile_size(config, config.tile_size_log2);
+    }
+    const uint8_t first = config.lossless ? 8 : 10;
+    const uint8_t second = config.lossless ? 10 : 8;
+    auto a = encode_animation_at_tile_size(config, first);
+    if (!a) return std::unexpected(a.error());
+    auto b = encode_animation_at_tile_size(config, second);
+    if (!b) return std::unexpected(b.error());
+    if (b->size() < a->size()) return b;
+    return a;
 }
 
 Result<std::vector<uint8_t>> encode_animation(const EncoderConfig& config) {

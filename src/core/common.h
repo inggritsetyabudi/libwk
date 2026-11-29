@@ -369,6 +369,7 @@ namespace wk
     constexpr char CHUNK_ICCP[4] = {'I', 'C', 'C', 'P'};
     constexpr char CHUNK_PROV[4] = {'P', 'R', 'O', 'V'};
     constexpr char CHUNK_ANIM[4] = {'A', 'N', 'I', 'M'};
+    constexpr char CHUNK_REFR[4] = {'R', 'E', 'F', 'R'};
     constexpr char CHUNK_TILE[4] = {'T', 'I', 'L', 'E'};
     constexpr char CHUNK_FEND[4] = {'F', 'E', 'N', 'D'};
 
@@ -388,6 +389,11 @@ namespace wk
     constexpr uint16_t FHDR_FLAG_HAS_WKMETA = 0x0020;
     constexpr uint16_t FHDR_FLAG_HAS_C2PA = 0x0040;
     constexpr uint16_t FHDR_FLAG_FULL_RANGE = 0x0080;
+    // Bit 8: the file contains a REFR chunk (inter-frame tile
+    // references, SPEC Section 4.5). Marker only: a decoder that
+    // does not know REFR rejects the file through the required
+    // chunk itself, not the flag. #anim #refr #fase9
+    constexpr uint16_t FHDR_FLAG_HAS_INTERFRAME_REF = 0x0100;
 
     // ITU-T H.273 Table 2 entries only: 0 Reserved, 1 BT.709,
     // 2 Unspecified, 4 BT.470M, 5 BT.601 625, 6 BT.601 525,
@@ -433,6 +439,7 @@ namespace wk
         }
         [[nodiscard]] bool is_tiled() const { return flags & FHDR_FLAG_TILED; }
         [[nodiscard]] bool has_wkmeta() const { return flags & FHDR_FLAG_HAS_WKMETA; }
+        [[nodiscard]] bool has_interframe_ref() const { return flags & FHDR_FLAG_HAS_INTERFRAME_REF; }
         [[nodiscard]] bool full_range() const { return flags & FHDR_FLAG_FULL_RANGE; }
 
         [[nodiscard]] uint32_t tiles_x() const
@@ -496,6 +503,29 @@ namespace wk
         uint16_t loop_count = 0;
         uint32_t background_rgba = 0;
         std::vector<AnimFrame> frames;
+    };
+
+    // One REFR entry (SPEC Section 4.5): the tile at tile_index in
+    // the frame's rect grid (row-major) reuses the canvas pixels at
+    // the canvas tile-grid position (src_tx, src_ty) — tile units,
+    // the same convention as TileHeader.tile_x/tile_y. The source is
+    // the canvas as it stands before the frame is composited (frames
+    // 0..k-1 composited, disposals applied), never a TILE chunk.
+    // #anim #refr #fase9
+    struct RefrEntry
+    {
+        uint16_t tile_index = 0;
+        uint16_t src_tx = 0;
+        uint16_t src_ty = 0;
+    };
+
+    // The REFR map of a file: per-frame reference lists, indexed by
+    // frame number. frames[0] is always empty (frame 0 has no
+    // earlier frame to refer to); frames.size() == frame_count
+    // when present.
+    struct RefrMap
+    {
+        std::vector<std::vector<RefrEntry>> frames;
     };
 
 }

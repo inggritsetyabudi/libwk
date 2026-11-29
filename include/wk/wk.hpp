@@ -178,6 +178,13 @@ namespace wk
         std::vector<AnimFrameInput> frames;
         uint16_t loop_count = 0;
         uint32_t background_rgba = 0x00000000u;
+        // Inter-frame tile reuse (SPEC Section 4.5): when false, the
+        // encoder may replace a frame's tile with a REFR entry pointing
+        // at an RGBA-identical tile position on the canvas before that
+        // frame. Set true to force the Slice 3 (v1) behaviour — no
+        // REFR chunk, no HAS_INTERFRAME_REF flag — as the comparison
+        // baseline for the 4.2 quality/size gates. #anim #refr #fase9
+        bool disable_interframe_reuse = false;
     };
 
     struct EncoderConfig
