@@ -1,4 +1,4 @@
-# WK Image Format — Bitstream Specification v0.2.10
+# WK Image Format — Bitstream Specification v0.2.11
 
 **MIME type:** `image/x-wk`  
 **File extension:** `.wk`  
@@ -25,6 +25,8 @@
 **v0.2.9 changes:** conditional zlib compression of the META chunk payload (see Section 7.7): the writer compresses the serialized WKMETA payload with zlib (level 6) only when the compressed form is strictly smaller, and signals it with chunk flag bit 3 (`CHUNK_FLAG_META_COMPRESSED`); the container version stays `0x0001` and the FHDR is unchanged. A decoder that does not know the flag feeds the raw bytes to the WKMETA parser, which rejects them (a zlib stream starts with 0x78, never the 0x01 wkmeta version), so old decoders fail cleanly on compressed-META files instead of misreading them. Measured 2026-11-22 (probe, real payloads): a 16-entry block with a 1,000-character description saves 602–964 B (42.82–68.56% with realistic text), 10 varied region STRUCTs save 1,216 B (81.61%); small payloads (EXIF import 13 B, one region 18 B) stay raw, and the 15 B quality-score-only baseline stays raw because it grows to 23 B compressed. ICCP and PROV are never compressed.
 
 **v0.2.10 changes:** coefficient-table encoding `7` (ParametricM3, see Section 6): a bank entry may store a fitted magnitude model instead of exact frequencies — 8 B per entry: 1 B tag + `z` u16 + `p1` u16 + `r` u8 + `max_mag` u16, where `z`/`4096` is the zero fraction, `p1`/`4096` the magnitude-1 fraction, `r`/`255` the geometric tail ratio, and `max_mag` the largest observed magnitude. The decoder rebuilds the table deterministically from the quantized parameters (the fitted table is the definition, so no exact-count check applies to it). The encoder writes tag 7 only when the whole payload (bank + streams, true rANS-coded sizes) is strictly smaller — winning-only per bank entry. A decoder that does not know tag 7 rejects the file cleanly ("uses an unknown encoding"). The container format (`0x0001`) is unchanged and files without tag-7 entries decode identically.
+
+**v0.2.11 changes:** inter-frame tile reuse for animation (Section 4.5): a file may carry one required REFR chunk after ANIM listing, per frame, the tiles that reuse canvas pixels from a canvas tile position (u16 src_tx, u16 src_ty); a referenced tile resolves to the canvas pixels at that position as the canvas stands before the frame is composited (frames 0..k-1 composited, disposals applied), bit-exact, so reuse cannot change PSNR. The ANIM layout is unchanged (10 + 16n bytes) and the FHDR gains a marker flag bit 8 (`HAS_INTERFRAME_REF`, Section 2.1); files without REFR decode identically. A decoder that does not know REFR rejects such files cleanly (unknown required chunk, and the old coverage rule as a second path). A frame may own zero TILE chunks when its grid is covered entirely by references (Section 4.1). The encoder does not write REFR yet (Slice 4.2); this version only defines the chunk and its validation.
 
 ---
 
@@ -59,6 +61,7 @@ FILE HEADER (magic + version)
 ├── ICCP  — ICC color profile (optional)
 ├── PROV  — C2PA manifest (optional)
 ├── ANIM  — Animation header (present iff animated)
+├── REFR  — Inter-frame tile references (present iff the file uses reuse, Section 4.5)
 ├── TILE  — Tile data (one or more, repeatable)
 ├── TILE  — ...
 └── FEND  — End marker (required, last, zero-byte payload)
@@ -104,6 +107,7 @@ drops the whole 24 B META chunk.
 | 5   | HAS_WKMETA     | META chunk present |
 | 6   | HAS_C2PA       | PROV chunk present |
 | 7   | FULL_RANGE     | Samples use full range (vs limited) |
+| 8   | HAS_INTERFRAME_REF | File contains a REFR chunk (inter-frame tile references, Section 4.5); marker only — an old decoder rejects a REFR file through the chunk itself, not the flag |
 
 ---
 
@@ -243,17 +247,25 @@ in the file's TILE chunk list (not a byte offset). The number of TILE
 chunks owned by frame k is the difference between its `tile_offset`
 and the next frame's `tile_offset`; the last frame owns the TILE
 chunks from its `tile_offset` to the end of the TILE list. The first
-frame's `tile_offset` MUST be 0, offsets MUST be strictly increasing,
-and every offset MUST be smaller than the number of TILE chunks in
-the file. No TILE chunk belongs to more than one frame, and no TILE
-chunk belongs to no frame. A decoder MUST reject a file whose offsets
+frame's `tile_offset` MUST be 0, offsets MUST be non-decreasing, and
+every offset MUST NOT exceed the number of TILE chunks in the file.
+A frame MAY own zero TILE chunks: its `tile_offset` then equals the
+next frame's `tile_offset` (or the number of TILE chunks, for the
+last frame), and its rectangle's tile grid is covered entirely by
+references (Section 4.5). Every TILE chunk belongs to exactly one
+frame (the offset ranges partition the TILE list), and no TILE chunk
+belongs to no frame. A decoder MUST reject a file whose offsets
 violate any of these rules.
 
-A frame's TILE chunks are the tiles of its rectangle (Section 4.2):
-the tile coordinates of a frame's TILE chunks MUST cover the tile
-grid of its rectangle exactly once. In version 1 there is no
-inter-frame reference: frames are independent, and a TILE chunk is
-never shared between frames.
+A frame's tiles are its owned TILE chunks plus its referenced
+positions (Section 4.5): the tile coordinates of a frame's owned
+chunks and references MUST cover the tile grid of its rectangle
+exactly once. A TILE chunk is never shared between frames: a
+reference does not point at a chunk, it points at a canvas tile
+position (Section 4.5), and the referenced tile resolves to the
+canvas pixels at that position as the canvas stands before the
+frame is composited. In version 1 (files without REFR) there is no
+inter-frame reference: frames are independent.
 
 ### 4.2 Frame rectangles
 
@@ -288,10 +300,121 @@ MUST have `blend_mode` and `disposal` in {0, 1}. A decoder MUST
 reject an ANIM payload that violates either rule. A valid animated
 file is one whose ANIM payload satisfies this section, whose
 `tile_offset` values satisfy Section 4.1, and whose every frame's
-TILE chunks cover its rectangle's tile grid exactly once — except for
-a lossless frame, which MAY instead have exactly one TILE chunk at
-(0, 0) holding the whole frame, in which case its rectangle MUST be
-the full canvas.
+TILE chunks plus REFR references cover its rectangle's tile grid
+exactly once — except for a lossless frame, which MAY instead have
+exactly one TILE chunk at (0, 0) holding the whole frame and no
+references, in which case its rectangle MUST be the full canvas.
+
+### 4.5 REFR Chunk — Inter-Frame Tile References (v0.2.11)
+
+A file that uses inter-frame tile reuse carries exactly one REFR
+chunk, required (chunk flags 0), placed after ANIM and before the
+first TILE chunk. A file without a REFR chunk is a version-1
+animated file and remains valid.
+
+Payload: for each frame k = 1..frame_count-1, in order, one section:
+
+| Offset | Size | Field | Type |
+|--------|------|-------|------|
+| 0      | 2    | count | uint16 — number of references in frame k |
+
+followed by `count` entries, each 6 bytes:
+
+| Offset | Size | Field         | Type   |
+|--------|------|---------------|--------|
+| 0      | 2    | tile_index    | uint16 — target tile index in the frame's rect grid, row-major |
+| 2      | 2    | src_tx        | uint16 — source canvas tile-grid x (tile units, as TileHeader.tile_x) |
+| 4      | 2    | src_ty        | uint16 — source canvas tile-grid y (tile units, as TileHeader.tile_y) |
+
+After the last frame's entries the payload MUST end: trailing bytes
+are rejected. `count` is a uint16, so a frame may reference at most
+65535 tiles; a larger grid writes the remaining tiles as owned
+chunks. Frame 0 has no section (it has no earlier frame to refer
+to — the canvas before frame 0 is only the background fill, and
+frame 0 must be written in full).
+
+Semantics: a reference (`tile_index`, `src_tx`, `src_ty`) says the
+tile at that position in frame k's rectangle is the canvas pixels
+at the canvas tile position (`src_tx`, `src_ty`), as the canvas
+stands before frame k is composited — that is, after frames 0..k-1
+have been composited onto it in order, with the disposal of each
+of those frames already applied (Section 4.3). The referenced
+pixels are pasted as the frame's own pixels at the target position,
+and the frame's `blend_mode` and `disposal` then apply to them
+exactly as to any other tile of the frame. Resolution reads only
+the canvas before frame k: it never reads a TILE chunk, never
+depends on which frame painted a pixel, and never depends on any
+disposal that has not yet applied — disposal is already reflected
+in the canvas by definition.
+
+Why this definition is correct. Blending is a function of
+(`src`, `dst`) with `dst` fixed to the canvas pixel at the target
+position: OVER blends `src` over `dst`, SOURCE replaces `dst`
+with `src`. If the substituted `src` (the canvas pixel at the
+source position) is RGBA-identical to the true `src` (the tile's
+decoded pixels), the compositing result is identical — for OVER
+with any alpha, and for SOURCE. The canvas is defined
+post-disposal, so a disposal can never change what a reference
+means: the reference always sees the canvas its frame will be
+composited onto.
+
+An encoder MUST only emit a reference when the tile's DECODED
+pixels (the reconstruction obtained by decoding the tile's own
+intra payload) are RGBA bit-identical to the canvas pixels at the
+source position. Source-pixel equality alone is NOT the predicate:
+with lossy encoding the canvas holds reconstructions of earlier
+frames, so a source pixel almost never equals the canvas pixel
+(quantization error), and emitting on source equality would change
+the decoded frame against the version-1 baseline. The decoded
+pixels of a reused tile are exactly the canvas pixels by the
+predicate, so a reference is bit-exact against the version-1
+baseline: it cannot change PSNR. For lossless frames the decoded
+pixels equal the source pixels, so the distinction vanishes. (An
+encoder MAY additionally emit a reference when the SOURCE pixels
+equal the canvas pixels — the decoded frame would then hold exact
+source pixels instead of the lossy reconstruction, improving PSNR
+— but that breaks bit-exactness against the baseline and is NOT
+part of this version; it needs its own decision.)
+
+A decoder MUST reject a file that violates any of these rules
+(all failures are hard failures, never wrong pixels):
+1. The source canvas tile position is outside the canvas tile
+   grid (`src_tx` >= ceil(width / tile_size) or `src_ty` >=
+   ceil(height / tile_size)).
+2. The source tile's dimensions differ from the target tile's
+   dimensions (edge tiles are narrower/shorter; the source
+   dimensions come from the canvas geometry at (`src_tx`,
+   `src_ty`) and must equal the target position's width and
+   height exactly).
+3. The target `tile_index` is outside the frame's rect grid, or a
+   position is covered twice (by two references, or by an owned
+   chunk and a reference).
+4. A frame owns zero TILE chunks and has zero references while
+   its rectangle is non-empty.
+5. The REFR chunk itself is malformed: more than one REFR chunk;
+   REFR not placed after ANIM and before the first TILE chunk;
+   a per-frame count larger than the frame's rect grid; or a
+   REFR chunk in a file with `frame_count == 1`.
+6. Flag inconsistency: `HAS_INTERFRAME_REF` (Section 2.1, bit 8)
+   set without a REFR chunk, or a REFR chunk without the flag.
+
+Rules that do NOT exist under the canvas definition, and why:
+there is no frame-order rule (a reference cannot point at the
+same frame, a later frame, or itself — the source is always the
+canvas before the frame, so a cycle is inexpressible); no
+transitivity rule (each entry is an independent canvas position,
+never a pointer to another reference); and no whole-frame-chunk
+rule (the source is canvas pixels, not a chunk — a lossless
+single-tile whole-frame chunk still paints the canvas, and its
+positions are valid sources like any other).
+
+A decoder that does not know REFR rejects a file that uses it
+cleanly, through two independent paths: the REFR chunk is required,
+so the unknown-required-chunk rule (Section 10 rule 4) rejects it;
+and even if it were skipped, the old coverage rule would reject the
+file, because a frame that relies on references owns fewer TILE
+chunks than its grid. A file without REFR is unaffected: it decodes
+exactly as before.
 
 ---
 
@@ -608,14 +731,25 @@ A conforming decoder MUST:
     `cicp_transfer` is 16 or 18); and reject a file whose FHDR flags
     disagree with the chunks present: `HAS_WKMETA` must match the
     presence of a META chunk, `ANIMATED` the presence of an ANIM
-    chunk, and `HAS_C2PA` the presence of a PROV chunk
+    chunk, `HAS_C2PA` the presence of a PROV chunk, and
+    `HAS_INTERFRAME_REF` the presence of a REFR chunk
 13. For an animated file, reject TILE chunks that do not belong to
     exactly one frame: the first frame's `tile_offset` must be 0,
-    offsets must be strictly increasing and smaller than the number
-    of TILE chunks, every frame's rectangle must lie inside the canvas
+    offsets must be non-decreasing and not exceed the number of
+    TILE chunks, every frame's rectangle must lie inside the canvas
     with non-zero width and height and be aligned to the tile grid
-    (Section 4.2), and every frame's TILE chunks must cover its
-    rectangle's tile grid exactly once — except for a lossless frame,
-    which may instead have exactly one TILE chunk at (0, 0) holding
-    the whole frame, in which case its rectangle must be the full
+    (Section 4.2), and every frame's owned TILE chunks plus REFR
+    references must cover its rectangle's tile grid exactly once —
+    except for a lossless frame, which may instead have exactly
+    one TILE chunk at (0, 0) holding the whole frame and no
+    references, in which case its rectangle must be the full
     canvas (Section 4.4)
+14. Reject a REFR chunk that violates Section 4.5: more than one
+    REFR chunk, REFR not placed after ANIM and before the first
+    TILE chunk, a REFR payload with trailing bytes, a per-frame
+    reference count larger than the frame's rect grid, a REFR
+    chunk in a file with `frame_count == 1`, or any reference that
+    violates the six rules of Section 4.5 (source canvas tile
+    position outside the grid, source/target dimension mismatch,
+    target outside the grid, double coverage, a frame with neither
+    owned chunks nor references, or a flag mismatch)

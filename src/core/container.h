@@ -36,6 +36,7 @@ struct WkFile {
   std::vector<uint8_t> icc_profile;
   std::vector<uint8_t> c2pa_manifest;
   std::optional<AnimHeader> animation;
+  std::optional<RefrMap> refr;
   std::vector<Chunk> tile_chunks;
 };
 
@@ -48,6 +49,9 @@ struct WkFile {
 
 [[nodiscard]] std::vector<uint8_t> serialize_anim(const AnimHeader &anim);
 [[nodiscard]] Result<AnimHeader> parse_anim(std::span<const uint8_t> data);
+
+[[nodiscard]] std::vector<uint8_t> serialize_refr(const RefrMap &refr);
+[[nodiscard]] Result<RefrMap> parse_refr(std::span<const uint8_t> data, uint32_t frame_count);
 
 [[nodiscard]] std::vector<uint8_t>
 serialize_tile_header(const TileHeader &tile);

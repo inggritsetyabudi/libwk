@@ -273,6 +273,72 @@ namespace wk
         return anim;
     }
 
+    std::vector<uint8_t> serialize_refr(const RefrMap &refr)
+    {
+        ByteWriter w;
+        // Frame 0 has no references: sections start at frame 1.
+        // count is a u16 (SPEC Section 4.5): a frame references at
+        // most 65535 tiles; larger grids write the rest as owned
+        // chunks. Each entry is 6 bytes: u16 tile_index, u16 src_tx,
+        // u16 src_ty (canvas tile-grid position). Callers (encoder
+        // 4.2, tests) respect the cap.
+        for (size_t k = 1; k < refr.frames.size(); ++k)
+        {
+            w.write_u16(static_cast<uint16_t>(refr.frames[k].size()));
+            for (const auto &e : refr.frames[k])
+            {
+                w.write_u16(e.tile_index);
+                w.write_u16(e.src_tx);
+                w.write_u16(e.src_ty);
+            }
+        }
+        return w.finish();
+    }
+
+    Result<RefrMap> parse_refr(std::span<const uint8_t> data, uint32_t frame_count)
+    {
+        ByteReader r(data);
+        RefrMap refr;
+        refr.frames.resize(frame_count);
+        // Sections run k = 1..frame_count-1: frame 0 has no earlier
+        // frame, so it has no section. Each entry is 6 bytes; the
+        // reader fails on truncation, so a lying count cannot
+        // overrun the payload. #anim #refr #fase9
+        for (uint32_t k = 1; k < frame_count; ++k)
+        {
+            auto count = r.read_u16();
+            if (!count)
+                return std::unexpected(count.error());
+            refr.frames[k].reserve(*count);
+            for (uint32_t i = 0; i < *count; ++i)
+            {
+                RefrEntry entry;
+                auto ti = r.read_u16();
+                if (!ti)
+                    return std::unexpected(ti.error());
+                entry.tile_index = *ti;
+                auto sx = r.read_u16();
+                if (!sx)
+                    return std::unexpected(sx.error());
+                entry.src_tx = *sx;
+                auto sy = r.read_u16();
+                if (!sy)
+                    return std::unexpected(sy.error());
+                entry.src_ty = *sy;
+                refr.frames[k].push_back(entry);
+            }
+        }
+        // The payload must hold exactly the per-frame sections:
+        // trailing bytes after the last frame must not be silently
+        // ignored.
+        if (r.remaining() != 0)
+        {
+            return std::unexpected(Error{ErrorCode::AnimationError,
+                                         "REFR payload has trailing bytes"});
+        }
+        return refr;
+    }
+
     std::vector<uint8_t> serialize_tile_header(const TileHeader &tile)
     {
         ByteWriter w;
@@ -342,22 +408,52 @@ namespace wk
         return chunk;
     }
 
+    // Empty reference list for files without REFR, so the coverage
+    // loop below reads the same code path with or without references.
+    static const std::vector<RefrEntry> kNoRefrEntries;
+
     // Validates an ANIM header against the canvas and the TILE list
     // (SPEC Section 4): frame_count >= 1 and the blend/disposal ranges
     // are already enforced by parse_anim; this checks what parse_anim
-    // cannot know — the canvas dimensions and the tile chunks. Runs at
-    // the end of parse_container, so every consumer of a .wk file gets
-    // the same rejection. #anim #fase9
+    // cannot know — the canvas dimensions, the tile chunks, and the
+    // REFR references (SPEC Section 4.5, canvas definition: a
+    // reference names a canvas tile position, never a chunk, so
+    // there is no frame-order, cycle, or transitivity rule to
+    // check — the source is always the canvas before the frame).
+    // Runs at the end of parse_container, so every consumer of a
+    // .wk file gets the same rejection. #anim #fase9
     [[nodiscard]] Result<void> validate_animation(const WkFile& file)
     {
         const FrameHeader& hdr = file.header;
         const AnimHeader& anim = *file.animation;
         const uint32_t tile_size = hdr.tile_size();
         const uint32_t total_tiles = static_cast<uint32_t>(file.tile_chunks.size());
+        const bool has_refr = file.refr.has_value();
+
+        // REFR structure first: a REFR chunk needs more than one
+        // frame (a single frame has nothing earlier to refer to),
+        // and its per-frame sections must match the animation.
+        if (has_refr)
+        {
+            if (anim.frame_count == 1)
+            {
+                return std::unexpected(Error{ErrorCode::AnimationError,
+                                             "REFR chunk on a single-frame animation"});
+            }
+            if (file.refr->frames.size() != anim.frame_count)
+            {
+                return std::unexpected(Error{ErrorCode::AnimationError,
+                                             "REFR frame count does not match ANIM"});
+            }
+        }
 
         // Offsets and rectangles first: they do not depend on the tile
         // headers, and a bad offset must fail before coverage is even
-        // attempted.
+        // attempted. Offsets are non-decreasing (not strictly
+        // increasing): a frame may own zero TILE chunks, in which
+        // case its offset equals the next frame's offset (or the
+        // TILE count, for the last frame), and its grid is covered
+        // entirely by references (SPEC Section 4.1).
         for (size_t k = 0; k < anim.frames.size(); ++k)
         {
             const AnimFrame& f = anim.frames[k];
@@ -369,12 +465,12 @@ namespace wk
                                                  "first frame tile_offset must be 0"});
                 }
             }
-            else if (f.tile_offset <= anim.frames[k - 1].tile_offset)
+            else if (f.tile_offset < anim.frames[k - 1].tile_offset)
             {
                 return std::unexpected(Error{ErrorCode::AnimationError,
-                                             "ANIM tile_offset must be strictly increasing"});
+                                             "ANIM tile_offset must be non-decreasing"});
             }
-            if (f.tile_offset >= total_tiles)
+            if (f.tile_offset > total_tiles)
             {
                 return std::unexpected(Error{ErrorCode::AnimationError,
                                              "ANIM tile_offset out of range"});
@@ -409,10 +505,11 @@ namespace wk
             }
         }
 
-        // Coverage: each frame's TILE chunks must cover its rectangle's
-        // tile grid exactly once (the per-frame analog of the still-image
-        // grid rule). The count check runs first so a wrong count fails
-        // without parsing tile headers.
+        // Coverage: each frame's owned TILE chunks plus its REFR
+        // references must cover its rectangle's tile grid exactly
+        // once (the per-frame analog of the still-image grid rule,
+        // extended by SPEC Section 4.5). The count check runs first
+        // so a wrong count fails without parsing tile headers.
         for (size_t k = 0; k < anim.frames.size(); ++k)
         {
             const AnimFrame& f = anim.frames[k];
@@ -421,17 +518,26 @@ namespace wk
                                      ? anim.frames[k + 1].tile_offset
                                      : total_tiles;
             const uint32_t owned = end - begin;
+            const std::vector<RefrEntry>& refs =
+                has_refr ? file.refr->frames[k] : kNoRefrEntries;
 
             // Lossless single-tile form (SPEC Section 4.4): one TILE at
             // (0, 0) holding the whole frame. A single (0, 0) tile is
             // always read as the whole frame, so its rectangle must be
             // the full canvas — a sub-rectangle here would be ambiguous.
+            // A whole-frame chunk cannot also serve as one tile of a
+            // grid, so a frame in this form must have no references.
             if (hdr.is_lossless() && owned == 1)
             {
                 auto single = parse_tile_header({file.tile_chunks[begin].payload.data(), 9});
                 if (!single) return std::unexpected(single.error());
                 if (single->tile_x == 0 && single->tile_y == 0)
                 {
+                    if (!refs.empty())
+                    {
+                        return std::unexpected(Error{ErrorCode::AnimationError,
+                                                     "lossless single-tile frame cannot have references"});
+                    }
                     if (f.rect_x == 0 && f.rect_y == 0 && f.rect_w == hdr.width &&
                         f.rect_h == hdr.height)
                     {
@@ -449,7 +555,17 @@ namespace wk
             const uint32_t rect_tiles_x = tx1 - tx0 + 1;
             const uint32_t rect_tiles_y = ty1 - ty0 + 1;
             const uint64_t expected = static_cast<uint64_t>(rect_tiles_x) * rect_tiles_y;
-            if (owned != expected)
+            // A per-frame reference count larger than the grid is
+            // malformed on its face (SPEC Section 4.5 rule 9).
+            if (refs.size() > expected)
+            {
+                return std::unexpected(Error{ErrorCode::AnimationError,
+                                             "REFR reference count exceeds frame rect grid"});
+            }
+            // A frame with zero owned chunks and zero references
+            // fails here too (SPEC Section 4.5 rule 8): its
+            // rectangle is non-empty, so expected >= 1.
+            if (static_cast<uint64_t>(owned) + refs.size() != expected)
             {
                 return std::unexpected(Error{ErrorCode::AnimationError,
                                              "frame TILE count does not match its rect"});
@@ -473,6 +589,71 @@ namespace wk
                                                  "duplicate TILE in frame"});
                 }
                 seen[index] = 1;
+            }
+            // Every reference of this frame, in SPEC Section 4.5
+            // rule order. Source checks run before the target
+            // checks, so a bad source is reported as such even when
+            // the target is also covered twice. Under the canvas
+            // definition there are no frame-order, cycle, or
+            // transitivity rules: the source is always the canvas
+            // before this frame, so a reference cannot point at the
+            // same frame, a later frame, or itself, and cannot form
+            // a chain.
+            const uint32_t grid_tiles_x = (hdr.width + tile_size - 1) / tile_size;
+            const uint32_t grid_tiles_y = (hdr.height + tile_size - 1) / tile_size;
+            for (const auto& e : refs)
+            {
+                // Rule 1 (canvas): the source canvas tile position
+                // must lie inside the canvas grid.
+                if (e.src_tx >= grid_tiles_x || e.src_ty >= grid_tiles_y)
+                {
+                    return std::unexpected(Error{ErrorCode::AnimationError,
+                                                 "REFR source tile position outside canvas"});
+                }
+                // Rule 3 (target range first: the dimension math
+                // below underflows on an out-of-range index).
+                if (e.tile_index >= expected)
+                {
+                    return std::unexpected(Error{ErrorCode::AnimationError,
+                                                 "REFR target tile index outside frame rect"});
+                }
+                // Rule 3 (double coverage).
+                if (seen[e.tile_index])
+                {
+                    return std::unexpected(Error{ErrorCode::AnimationError,
+                                                 "duplicate TILE in frame"});
+                }
+                // Rule 2: source and target tiles must have exactly
+                // the same dimensions. The source dimensions come
+                // from the canvas geometry at (src_tx, src_ty) —
+                // edge canvas tiles are narrower/shorter, exactly
+                // like edge target tiles.
+                const uint32_t src_w = std::min(tile_size, hdr.width - e.src_tx * tile_size);
+                const uint32_t src_h = std::min(tile_size, hdr.height - e.src_ty * tile_size);
+                const uint32_t tgt_tx = tx0 + (e.tile_index % rect_tiles_x);
+                const uint32_t tgt_ty = ty0 + (e.tile_index / rect_tiles_x);
+                const uint32_t tgt_w =
+                    std::min(tile_size, static_cast<uint32_t>(f.rect_x) + f.rect_w -
+                                             tgt_tx * tile_size);
+                const uint32_t tgt_h =
+                    std::min(tile_size, static_cast<uint32_t>(f.rect_y) + f.rect_h -
+                                             tgt_ty * tile_size);
+                if (src_w != tgt_w || src_h != tgt_h)
+                {
+                    return std::unexpected(Error{ErrorCode::AnimationError,
+                                                 "REFR source tile dimensions do not match target"});
+                }
+                seen[e.tile_index] = 1;
+            }
+            // Implied by the count check plus no duplicates, but
+            // verified explicitly: every grid position covered.
+            for (char s : seen)
+            {
+                if (!s)
+                {
+                    return std::unexpected(Error{ErrorCode::AnimationError,
+                                                 "frame TILE count does not match its rect"});
+                }
             }
         }
 
@@ -508,6 +689,7 @@ namespace wk
         bool got_iccp = false;
         bool got_prov = false;
         bool got_anim = false;
+        bool got_refr = false;
 
         while (!r.at_end())
         {
@@ -630,6 +812,31 @@ namespace wk
                 got_anim = true;
                 continue;
             }
+            if (chunk->is_type(CHUNK_REFR))
+            {
+                // REFR (SPEC Section 4.5) is a required singleton
+                // chunk: after ANIM, before the first TILE. An old
+                // decoder rejects it as an unknown required chunk;
+                // a file without ANIM has no frames to refer to.
+                if (!got_anim)
+                {
+                    return std::unexpected(Error{ErrorCode::InvalidChunkType, "REFR must follow ANIM chunk"});
+                }
+                if (saw_tiles)
+                {
+                    return std::unexpected(Error{ErrorCode::InvalidChunkType, "REFR must precede TILE chunks"});
+                }
+                if (got_refr)
+                {
+                    return std::unexpected(Error{ErrorCode::InvalidChunkType, "duplicate REFR chunk"});
+                }
+                auto refr = parse_refr(chunk->payload, file.animation->frame_count);
+                if (!refr)
+                    return std::unexpected(refr.error());
+                file.refr = std::move(*refr);
+                got_refr = true;
+                continue;
+            }
             if (chunk->is_type(CHUNK_TILE))
             {
                 if (chunk->payload.size() < 9)
@@ -693,6 +900,11 @@ namespace wk
             return std::unexpected(Error{ErrorCode::InvalidHeader,
                                          "FHDR HAS_C2PA flag does not match PROV chunk presence"});
         }
+        if (file.header.has_interframe_ref() != got_refr)
+        {
+            return std::unexpected(Error{ErrorCode::InvalidHeader,
+                                         "FHDR HAS_INTERFRAME_REF flag does not match REFR chunk presence"});
+        }
 
         if (file.animation)
         {
@@ -744,6 +956,12 @@ namespace wk
         {
             auto anim_payload = serialize_anim(*file.animation);
             write_chunk(w, CHUNK_ANIM, 0, anim_payload);
+        }
+
+        if (file.refr)
+        {
+            auto refr_payload = serialize_refr(*file.refr);
+            write_chunk(w, CHUNK_REFR, 0, refr_payload);
         }
 
         for (const auto &tile : file.tile_chunks)

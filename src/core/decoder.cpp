@@ -15,6 +15,7 @@
 
 #include "common.h"
 #include "container.h"
+#include "decoder_internal.h"
 #include "mode_stream.h"
 #include "colorspace.h"
 #include "lossless.h"
@@ -485,12 +486,33 @@ Result<Image> decode_lossy_region(const WkFile& file, size_t tile_begin, size_t 
     return output;
 }
 
+// Forward declaration: defined below (after decode_owned_frame_pixels).
+// decode_frame_pixels resolves references through it.
+// #anim #refr #fase9
+[[nodiscard]] static Result<Image> resolve_frame_pixels(const WkFile& file,
+                                                        uint32_t frame_index,
+                                                        const Image& canvas_before);
+
 // Decodes one animation frame's own pixels (its rectangle, no canvas,
 // no compositing): the frame's TILE chunks only, per SPEC Section 4.1.
 Result<Image> decode_frame_pixels(const WkFile& file, uint32_t frame_index) {
     const auto& hdr = file.header;
     const AnimHeader& anim = *file.animation;
     const AnimFrame& frame = anim.frames[frame_index];
+
+    // Slice 4.3: a frame that uses inter-frame references resolves
+    // them against the canvas before it (SPEC Section 4.5) — the
+    // canvas is the post-disposal composite of frames 0..k-1, so the
+    // resolved pixels are exactly what the decoder's compositing
+    // loop sees. The 4.1 guard that refused such frames is gone.
+    // #anim #refr #fase9
+    if (file.refr && frame_index < file.refr->frames.size() &&
+        !file.refr->frames[frame_index].empty()) {
+        auto canvas_before = animation_canvas_before(file, frame_index);
+        if (!canvas_before) return std::unexpected(canvas_before.error());
+        return resolve_frame_pixels(file, frame_index, *canvas_before);
+    }
+
     const size_t begin = frame.tile_offset;
     const size_t end = (frame_index + 1 < anim.frames.size())
                            ? anim.frames[frame_index + 1].tile_offset
@@ -565,6 +587,133 @@ Result<Image> decode_still_image(const WkFile& file, const DecoderConfig& config
     return decode_lossy_region(file, 0, file.tile_chunks.size(), 0, 0, width, height);
 }
 
+// Decodes only the OWNED tiles of frame k into a rect-sized raster
+// (no REFR resolution): the owned run [tile_offset, next offset). A
+// frame that owns zero tiles yields an all-zero raster — the caller
+// fills every grid position from references.
+// A one-tile run at (0,0) is the SPEC Section 4.4 lossless
+// exception: the tile holds the WHOLE FRAME (whole-frame payload).
+// The branch applies ONLY when the frame has no references and its
+// rect is the full canvas: then the single tile must cover the
+// whole grid, so the payload is whole-frame by construction, and
+// the canvas-sized raster below IS the rect-sized raster. A
+// sub-rect frame at (0,0) with one ordinary tile must NOT take
+// this branch — its payload holds one tile's pixels, and decoding
+// it as a whole frame fails ("LZ backref exceeds pixel count").
+// (A 1-owned-tile-at-(0,0) frame WITH references is rejected by
+// validation, so the no-refs condition also keeps this branch out
+// of the resolve path's rect-relative indexing.)
+// #anim #refr #fase9
+[[nodiscard]] static Result<Image> decode_owned_frame_pixels(const WkFile& file,
+                                                             uint32_t frame_index) {
+    const auto& hdr = file.header;
+    const AnimHeader& anim = *file.animation;
+    const AnimFrame& frame = anim.frames[frame_index];
+    const size_t begin = frame.tile_offset;
+    const size_t end = (frame_index + 1 < anim.frames.size())
+                           ? anim.frames[frame_index + 1].tile_offset
+                           : file.tile_chunks.size();
+    if (begin == end) {
+        return Image(frame.rect_w, frame.rect_h, static_cast<BitDepth>(hdr.bit_depth),
+                     hdr.has_alpha());
+    }
+    if (hdr.is_lossless()) {
+        const bool no_refs = !file.refr || frame_index >= file.refr->frames.size() ||
+                             file.refr->frames[frame_index].empty();
+        const bool full_canvas = frame.rect_x == 0 && frame.rect_y == 0 &&
+                                 frame.rect_w == hdr.width && frame.rect_h == hdr.height;
+        if (no_refs && full_canvas && end - begin == 1) {
+            TileHeader header;
+            auto tile_data = tile_payload_view(file.tile_chunks[begin], header);
+            if (!tile_data) return std::unexpected(tile_data.error());
+            if (header.tile_x == 0 && header.tile_y == 0) {
+                return decode_lossless_single_tile(file, begin);
+            }
+        }
+        return decode_lossless_region(file, begin, end, frame.rect_x, frame.rect_y,
+                                      frame.rect_w, frame.rect_h);
+    }
+    return decode_lossy_region(file, begin, end, frame.rect_x, frame.rect_y,
+                               frame.rect_w, frame.rect_h);
+}
+
+// Resolves frame k's own pixels against the canvas before frame k:
+// owned tiles decoded, reference positions filled from the canvas at
+// the referenced canvas tile positions (SPEC Section 4.5). The caller
+// guarantees canvas_before is the decoder canvas before frame k.
+// #anim #refr #fase9
+[[nodiscard]] static Result<Image> resolve_frame_pixels(const WkFile& file,
+                                                        uint32_t frame_index,
+                                                        const Image& canvas_before) {
+    const auto& hdr = file.header;
+    const AnimHeader& anim = *file.animation;
+    const AnimFrame& frame = anim.frames[frame_index];
+    auto owned = decode_owned_frame_pixels(file, frame_index);
+    if (!owned) return std::unexpected(owned.error());
+    if (!file.refr || frame_index >= file.refr->frames.size()) return owned;
+    const auto& refs = file.refr->frames[frame_index];
+    if (refs.empty()) return owned;
+
+    const uint32_t tile_size = hdr.tile_size();
+    const uint32_t tx0 = frame.rect_x / tile_size;
+    const uint32_t ty0 = frame.rect_y / tile_size;
+    const uint32_t rect_tiles_x =
+        (static_cast<uint32_t>(frame.rect_x) + frame.rect_w - 1) / tile_size - tx0 + 1;
+    const size_t bpp = owned->bytes_per_pixel();
+    for (const auto& e : refs) {
+        const uint32_t tx = tx0 + (e.tile_index % rect_tiles_x);
+        const uint32_t ty = ty0 + (e.tile_index / rect_tiles_x);
+        // Target dimensions come from the RECT edge (a sub-rect's edge
+        // tile is narrower than the canvas edge tile); the source
+        // dimensions come from the canvas geometry and are equal by
+        // validation (SPEC Section 4.5 rule 2).
+        const uint32_t tw = std::min(tile_size, static_cast<uint32_t>(frame.rect_x) +
+                                                     frame.rect_w - tx * tile_size);
+        const uint32_t th = std::min(tile_size, static_cast<uint32_t>(frame.rect_y) +
+                                                     frame.rect_h - ty * tile_size);
+        const uint32_t dst_x = (tx - tx0) * tile_size;
+        const uint32_t dst_y = (ty - ty0) * tile_size;
+        const uint32_t src_x = static_cast<uint32_t>(e.src_tx) * tile_size;
+        const uint32_t src_y = static_cast<uint32_t>(e.src_ty) * tile_size;
+        for (uint32_t y = 0; y < th; ++y) {
+            const uint8_t* src_row = canvas_before.row(src_y + y) +
+                                     static_cast<size_t>(src_x) * bpp;
+            uint8_t* dst_row = owned->row(dst_y + y) + static_cast<size_t>(dst_x) * bpp;
+            std::memcpy(dst_row, src_row, static_cast<size_t>(tw) * bpp);
+        }
+    }
+    return owned;
+}
+
+// The decoder canvas before frame frame_index (SPEC Section 4.3):
+// frames 0..frame_index-1 composited in order onto a
+// background-filled canvas, each frame's disposal applied after it is
+// composited. frame_index == 0 returns the bare background canvas.
+// REFR entries are resolved against the running canvas by
+// resolve_frame_pixels, so this is the exact canvas a reference in
+// frame frame_index sees. #anim #refr #fase9
+Result<Image> animation_canvas_before(const WkFile& file, uint32_t frame_index) {
+    const auto& hdr = file.header;
+    const AnimHeader& anim = *file.animation;
+    if (frame_index > anim.frame_count) {
+        return std::unexpected(Error{ErrorCode::InvalidParameter,
+                                     "frame index out of range"});
+    }
+    const BgRgba bg = split_background_rgba(anim.background_rgba);
+    Image canvas(hdr.width, hdr.height, static_cast<BitDepth>(hdr.bit_depth), hdr.has_alpha());
+    fill_image(canvas, bg);
+    for (uint32_t k = 0; k < frame_index; ++k) {
+        auto pixels = resolve_frame_pixels(file, k, canvas);
+        if (!pixels) return std::unexpected(pixels.error());
+        const AnimFrame& frame = anim.frames[k];
+        composite_rect(canvas, *pixels, frame);
+        if (frame.disposal == 1) {
+            fill_rect(canvas, frame.rect_x, frame.rect_y, frame.rect_w, frame.rect_h, bg);
+        }
+    }
+    return canvas;
+}
+
 // Composited frame n (SPEC Section 4.3): the canvas after frames 0..n
 // are composited in order, with the disposals of frames 0..n-1 applied
 // between frames. A frame's own disposal never affects its own display:
@@ -595,7 +744,13 @@ Result<Image> decode_frame_impl(const WkFile& file, uint32_t frame_index, const 
     Image canvas(width, height, static_cast<BitDepth>(hdr.bit_depth), hdr.has_alpha());
     fill_image(canvas, bg);
     for (uint32_t k = 0; k <= frame_index; ++k) {
-        auto pixels = decode_frame_pixels(file, k);
+        // Slice 4.3: resolve frame k against the running canvas —
+        // at this point canvas IS the canvas before frame k
+        // (background + frames 0..k-1 composited, disposals applied),
+        // which is exactly what resolve_frame_pixels requires.
+        // Owned tiles decode, REFR positions fill from the canvas.
+        // #anim #refr #fase9
+        auto pixels = resolve_frame_pixels(file, k, canvas);
         if (!pixels) return std::unexpected(pixels.error());
         const AnimFrame& frame = anim.frames[k];
         composite_rect(canvas, *pixels, frame);
