@@ -30,6 +30,7 @@ constexpr uint32_t kLossyTileLayoutTagV8 = 0x384d4843u;
 constexpr uint32_t kLossyTileLayoutTagV9 = 0x394d4843u;
 constexpr uint32_t kLossyTileLayoutTagV10 = 0x3a4d4843u;
 constexpr uint32_t kLossyTileLayoutTagV11 = 0x3b4d4843u;
+constexpr uint32_t kLossyTileLayoutTagV12 = 0x3c4d4843u;
 
 constexpr uint8_t kLossyTileSyntaxFlagAdaptiveSpanStreams = 1u << 0;
 constexpr uint8_t kLossyTileSyntaxFlagPlaneCoeffExtents = 1u << 1;

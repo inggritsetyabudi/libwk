@@ -58,6 +58,13 @@ struct LossyCoeffStreamConfig {
     bool elide_single_symbol_streams = false;
     bool use_significance_maps = false;
     bool use_adaptive_sign_streams = false;
+    // #rans: one rANS stream per payload (V12) instead of one stream
+    // per coefficient position. The decoder switches tables at segment
+    // boundaries; the boundaries derive from spans + presence, so no
+    // extra signalling bytes are stored. Single-symbol elision does
+    // not apply to the merged stream (an elided position's symbols
+    // code at ~0 bits there).
+    bool use_merged_rans_streams = false;
     // Bit depth of the image being coded (8, 10 or 12). Drives the
     // coefficient symbol range via coeff_symbol_offset().
     uint8_t bit_depth = 8;

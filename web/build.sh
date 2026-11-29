@@ -22,6 +22,9 @@ EXPORTED_RUNTIME="['wasmMemory']"
 # hand; wk_sources <section> prints that section's paths, one per
 # line, relative to the repository root. The web build reads the
 # [core], [stb], [webp], [avif], [dav1d] and [dav1d_tmpl] sections.
+# It reads [core] minus src/core/jxl_decode.cpp: JXL is native-only
+# (see src/core/jxl_decode.h) and web/jxl_stub.cpp provides its two
+# symbols instead.
 # It does NOT read [libyuv]: the AVIF decoder is unreachable from
 # the wasm exports, so it is dropped by DCE either way, and the
 # libyuv objects are not needed to link. It does NOT read the
@@ -90,7 +93,9 @@ done
 
 # em++ (not emcc): the engine is C++ and the link needs the C++
 # standard library (operator new/delete, std::string).
-CORE_SOURCES="$(wk_sources core | sed 's|^|../|')"
+# jxl_decode.cpp is native-only (see src/core/jxl_decode.h) and is
+# excluded here; web/jxl_stub.cpp provides its two symbols instead.
+CORE_SOURCES="$(wk_sources core | grep -v 'src/core/jxl_decode.cpp' | sed 's|^|../|')"
 STB_SOURCES="$(wk_sources stb | sed 's|^|../|')"
 em++ \
   -I../include \
@@ -102,6 +107,7 @@ em++ \
   $CORE_SOURCES \
   $STB_SOURCES \
   threading_stub.cpp \
+  jxl_stub.cpp \
   $WEBP_OBJS \
   $AVIF_OBJS \
   $DAV1D_OBJS \

@@ -380,7 +380,7 @@ Result<Image> decode_lossy_region(const WkFile& file, size_t tile_begin, size_t 
     if (!subsampling) return std::unexpected(subsampling.error());
 
     // A file is mixed (per-tile subsampling) when any tile uses the
-    // V11 layout. Legacy files take the old path below, so they decode
+    // V11 or V12 layout. Legacy files take the old path below, so they decode
     // bit-identically (one global upsample); mixed files composite
     // chroma at full resolution, upsampling each 420 tile to its own
     // region (SPEC v0.2.6).
@@ -389,7 +389,8 @@ Result<Image> decode_lossy_region(const WkFile& file, size_t tile_begin, size_t 
         TileHeader tile_header;
         auto tile_data = tile_payload_view(file.tile_chunks[i], tile_header);
         if (!tile_data) return std::unexpected(tile_data.error());
-        if (peek_lossy_layout_tag(*tile_data) == kLossyTileLayoutTagV11) {
+        if (peek_lossy_layout_tag(*tile_data) == kLossyTileLayoutTagV11 ||
+            peek_lossy_layout_tag(*tile_data) == kLossyTileLayoutTagV12) {
             has_v11_tile = true;
             break;
         }

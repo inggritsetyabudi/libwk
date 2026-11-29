@@ -249,22 +249,26 @@ TEST(ParametricTableTest, ReadParamEntryRejectsOutOfRangeParams) {
 
     // z_q above the 4096 ceiling.
     {
-        ByteReader reader(make_bytes(4097, 0, 128, 0));
+        const auto bytes = make_bytes(4097, 0, 128, 0);
+        ByteReader reader(bytes);
         EXPECT_FALSE(read_parametric_m3_params(reader, /*limit=*/16, "unit").has_value());
     }
     // p1_q above the 4096 ceiling.
     {
-        ByteReader reader(make_bytes(0, 4097, 128, 0));
+        const auto bytes = make_bytes(0, 4097, 128, 0);
+        ByteReader reader(bytes);
         EXPECT_FALSE(read_parametric_m3_params(reader, /*limit=*/16, "unit").has_value());
     }
     // z_q + p1_q above 4096.
     {
-        ByteReader reader(make_bytes(3000, 2000, 128, 0));
+        const auto bytes = make_bytes(3000, 2000, 128, 0);
+        ByteReader reader(bytes);
         EXPECT_FALSE(read_parametric_m3_params(reader, /*limit=*/16, "unit").has_value());
     }
     // max_mag beyond the symbol limit.
     {
-        ByteReader reader(make_bytes(2048, 1024, 128, 17));
+        const auto bytes = make_bytes(2048, 1024, 128, 17);
+        ByteReader reader(bytes);
         EXPECT_FALSE(read_parametric_m3_params(reader, /*limit=*/16, "unit").has_value());
     }
 }

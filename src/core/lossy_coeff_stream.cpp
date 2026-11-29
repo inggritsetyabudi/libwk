@@ -388,6 +388,110 @@ struct CoeffContextAnalysis {
     return {};
 }
 
+// #rans: encode one coefficient position's magnitude symbols into a
+// shared RansEncoder (V12 merged stream). The order is the same as
+// encode_coeff_context_stream's: blocks in reverse order, skipping
+// blocks whose span ends at or before this position and (with a
+// significance map) zero values. The decoder derives the segment
+// length from spans + presence, so no count is signalled.
+void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
+                                 std::span<const DctBlockI16> blocks,
+                                 std::span<const uint8_t> spans,
+                                 int coeff_index,
+                                 const LossyCoeffTable& table,
+                                 const SymbolCoding& coding,
+                                 bool use_significance_map) {
+    for (size_t reverse_index = blocks.size(); reverse_index > 0; --reverse_index) {
+        const size_t block_index = reverse_index - 1;
+        if (spans[block_index] <= coeff_index) {
+            continue;
+        }
+        const int value = static_cast<int>(blocks[block_index][coeff_index]);
+        if (use_significance_map && value == 0) {
+            continue;
+        }
+        encoder.encode(table, coding.encode(value));
+    }
+}
+
+// #rans: write one plane payload's coefficient streams as a single
+// merged rANS stream (V12). Layout: presence bytes per position in
+// order, then one u32 size + the merged stream, then sign bits per
+// position in order. The tables are written by the caller (bank or
+// sequential), exactly as in the per-position layout; only the stream
+// section changes. Single-symbol elision does NOT apply here: an
+// elided position's symbols code at ~0 bits in the merged stream
+// (its table frequency is 4096/4096), which is what the prototype
+// measured.
+[[nodiscard]] Result<void> write_merged_plane_payload_streams(
+    ByteWriter& writer,
+    std::span<const DctBlockI16> blocks,
+    std::span<const uint8_t> spans,
+    std::span<const LossyCoeffTable> tables,
+    std::span<const EncodedCoeffContextStream> streams,
+    const SymbolCoding& coding) {
+    for (size_t pos = 0; pos < streams.size(); ++pos) {
+        if (streams[pos].use_significance_map && streams[pos].active_blocks > 0) {
+            writer.write_bytes(streams[pos].presence_bytes);
+        }
+    }
+    RansEncoder<RANS_PRECISION_BITS> encoder;
+    encoder.init();
+    for (size_t reverse_pos = streams.size(); reverse_pos > 0; --reverse_pos) {
+        const size_t pos = reverse_pos - 1;
+        encode_merged_coeff_segment(encoder, blocks, spans, static_cast<int>(pos),
+                                    tables[pos], coding, streams[pos].use_significance_map);
+    }
+    const std::vector<uint8_t> merged = encoder.finish();
+    writer.write_u32(static_cast<uint32_t>(merged.size()));
+    writer.write_bytes(merged);
+    for (size_t pos = 0; pos < streams.size(); ++pos) {
+        writer.write_bytes(streams[pos].sign_bits);
+    }
+    return {};
+}
+
+// #rans: the shared-chroma form of the merged section. One segment
+// per position holds the Cb symbols followed by the Cr symbols, both
+// with the position's shared table (the prototype's segment order).
+// Presence and sign bytes are written per position, Cb then Cr, the
+// same relative order as the per-position layout.
+[[nodiscard]] Result<void> write_merged_chroma_payload_streams(
+    ByteWriter& writer,
+    std::span<const DctBlockI16> cb_blocks,
+    std::span<const DctBlockI16> cr_blocks,
+    std::span<const uint8_t> spans,
+    std::span<const LossyCoeffTable> tables,
+    std::span<const EncodedCoeffContextStream> cb_streams,
+    std::span<const EncodedCoeffContextStream> cr_streams,
+    const SymbolCoding& coding) {
+    for (size_t pos = 0; pos < tables.size(); ++pos) {
+        if (cb_streams[pos].use_significance_map && cb_streams[pos].active_blocks > 0) {
+            writer.write_bytes(cb_streams[pos].presence_bytes);
+        }
+        if (cr_streams[pos].use_significance_map && cr_streams[pos].active_blocks > 0) {
+            writer.write_bytes(cr_streams[pos].presence_bytes);
+        }
+    }
+    RansEncoder<RANS_PRECISION_BITS> encoder;
+    encoder.init();
+    for (size_t reverse_pos = tables.size(); reverse_pos > 0; --reverse_pos) {
+        const size_t pos = reverse_pos - 1;
+        encode_merged_coeff_segment(encoder, cb_blocks, spans, static_cast<int>(pos),
+                                    tables[pos], coding, cb_streams[pos].use_significance_map);
+        encode_merged_coeff_segment(encoder, cr_blocks, spans, static_cast<int>(pos),
+                                    tables[pos], coding, cr_streams[pos].use_significance_map);
+    }
+    const std::vector<uint8_t> merged = encoder.finish();
+    writer.write_u32(static_cast<uint32_t>(merged.size()));
+    writer.write_bytes(merged);
+    for (size_t pos = 0; pos < tables.size(); ++pos) {
+        writer.write_bytes(cb_streams[pos].sign_bits);
+        writer.write_bytes(cr_streams[pos].sign_bits);
+    }
+    return {};
+}
+
 [[nodiscard]] Result<size_t> decode_elided_single_symbol_stream(
     ByteReader& reader,
     std::span<const uint8_t> spans,
@@ -591,6 +695,235 @@ struct CoeffContextAnalysis {
     }
 
     return stream;
+}
+
+// #rans: decode one position's magnitudes from a shared merged rANS
+// decoder (V12). Presence (empty when no significance map) and the
+// spans determine how many symbols this segment holds; the caller
+// reads all presence bytes before the merged stream. Returns the
+// nonzero count, which sizes the packed sign read that follows.
+[[nodiscard]] Result<size_t> decode_merged_coeff_segment(
+    RansDecoder<RANS_PRECISION_BITS>& decoder,
+    std::span<const uint8_t> spans,
+    int coeff_index,
+    const LossyCoeffTable& table,
+    const SymbolCoding& coding,
+    std::span<const uint8_t> presence,
+    std::span<DctBlockI16> blocks) {
+    size_t nonzero_count = 0;
+    size_t presence_index = 0;
+    for (size_t block_index = 0; block_index < blocks.size(); ++block_index) {
+        if (spans[block_index] <= coeff_index) {
+            continue;
+        }
+        if (!presence.empty() && presence[presence_index++] == 0) {
+            blocks[block_index][coeff_index] = 0;
+            continue;
+        }
+        const int symbol = decoder.decode(table);
+        if (!decoder.ok()) {
+            return std::unexpected(Error{ErrorCode::RansError, "corrupt merged rANS stream"});
+        }
+        blocks[block_index][coeff_index] = coding.decode(symbol);
+        nonzero_count += blocks[block_index][coeff_index] != 0 ? 1u : 0u;
+    }
+    return nonzero_count;
+}
+
+// #rans: read and apply one position's packed sign bits after its
+// magnitudes were decoded from the merged stream (V12). Mirrors the
+// split-sign handling of read_coeff_context_stream, minus the elided
+// single-symbol path (V12 never elides).
+[[nodiscard]] Result<void> apply_merged_coeff_signs(
+    ByteReader& reader,
+    std::span<const uint8_t> spans,
+    int coeff_index,
+    const SymbolCoding& coding,
+    std::span<const uint8_t> presence,
+    size_t nonzero_count,
+    uint8_t sign_mode,
+    std::span<DctBlockI16> blocks,
+    std::string_view label) {
+    if (!coding.split_magnitude_signs) {
+        return {};
+    }
+    if (sign_mode == kCoefficientSignModeRawPacked) {
+        auto sign_bits = read_packed_coefficient_signs(reader, nonzero_count, label);
+        if (!sign_bits) {
+            return std::unexpected(sign_bits.error());
+        }
+        size_t sign_index = 0;
+        size_t presence_index = 0;
+        for (size_t block_index = 0; block_index < blocks.size(); ++block_index) {
+            if (spans[block_index] <= coeff_index) {
+                continue;
+            }
+            if (!presence.empty() && presence[presence_index++] == 0) {
+                continue;
+            }
+            auto& value = blocks[block_index][coeff_index];
+            if (value == 0) {
+                continue;
+            }
+            if ((*sign_bits)[sign_index++] != 0) {
+                value = static_cast<int16_t>(-value);
+            }
+        }
+        return {};
+    }
+    if (sign_mode == kCoefficientSignModeAllNegative) {
+        for (size_t block_index = 0; block_index < blocks.size(); ++block_index) {
+            auto& value = blocks[block_index][coeff_index];
+            if (value > 0) {
+                value = static_cast<int16_t>(-value);
+            }
+        }
+        return {};
+    }
+    if (sign_mode != kCoefficientSignModeAllPositive) {
+        return std::unexpected(Error{ErrorCode::DecodeFailed,
+                                     "lossy coefficient sign mode is invalid"});
+    }
+    return {};
+}
+
+// #rans: read one plane payload's merged stream section (V12):
+// presence bytes per position in order, then one u32 size + the
+// merged rANS stream, then sign bits per position in order. All
+// presence bytes precede the stream because the segment lengths
+// derive from them.
+[[nodiscard]] Result<void> read_merged_plane_payload_streams(
+    ByteReader& reader,
+    std::span<const uint8_t> spans,
+    std::span<const LossyCoeffTable> tables,
+    const SymbolCoding& coding,
+    std::span<const uint8_t> significance_flags,
+    std::span<const uint8_t> sign_modes,
+    std::span<DctBlockI16> blocks) {
+    const int coeff_limit = static_cast<int>(tables.size());
+    std::vector<std::vector<uint8_t>> presences(static_cast<size_t>(coeff_limit));
+    for (int pos = 0; pos < coeff_limit; ++pos) {
+        const size_t active = count_active_blocks(spans, pos);
+        if (significance_flags[static_cast<size_t>(pos)] != 0 && active > 0) {
+            auto presence = read_adaptive_coefficient_presence(reader, active, "lossy");
+            if (!presence) {
+                return std::unexpected(presence.error());
+            }
+            presences[static_cast<size_t>(pos)] = std::move(*presence);
+        }
+    }
+    auto encoded_size = reader.read_u32();
+    if (!encoded_size) {
+        return std::unexpected(encoded_size.error());
+    }
+    auto encoded = reader.read_bytes(*encoded_size);
+    if (!encoded) {
+        return std::unexpected(encoded.error());
+    }
+    RansDecoder<RANS_PRECISION_BITS> decoder;
+    decoder.init(encoded->data(), encoded->size());
+    if (!decoder.ok()) {
+        return std::unexpected(Error{ErrorCode::RansError, "invalid merged rANS stream header"});
+    }
+    for (int pos = 0; pos < coeff_limit; ++pos) {
+        auto nonzero = decode_merged_coeff_segment(
+            decoder, spans, pos, tables[static_cast<size_t>(pos)], coding,
+            presences[static_cast<size_t>(pos)], blocks);
+        if (!nonzero) {
+            return std::unexpected(nonzero.error());
+        }
+        auto applied = apply_merged_coeff_signs(
+            reader, spans, pos, coding, presences[static_cast<size_t>(pos)], *nonzero,
+            sign_modes[static_cast<size_t>(pos)], blocks, "lossy");
+        if (!applied) {
+            return std::unexpected(applied.error());
+        }
+    }
+    if (!decoder.ok()) {
+        return std::unexpected(Error{ErrorCode::RansError, "corrupt merged rANS stream"});
+    }
+    return {};
+}
+
+// #rans: the shared-chroma form of the merged section reader. One
+// segment per position holds the Cb symbols followed by the Cr
+// symbols; presence and sign bytes are read per position, Cb then
+// Cr, the same relative order as the writer.
+[[nodiscard]] Result<void> read_merged_chroma_payload_streams(
+    ByteReader& reader,
+    std::span<const uint8_t> spans,
+    std::span<const LossyCoeffTable> tables,
+    const SymbolCoding& coding,
+    std::span<const uint8_t> significance_flags,
+    std::span<const uint8_t> cb_sign_modes,
+    std::span<const uint8_t> cr_sign_modes,
+    std::span<DctBlockI16> cb_blocks,
+    std::span<DctBlockI16> cr_blocks) {
+    const int coeff_limit = static_cast<int>(tables.size());
+    std::vector<std::vector<uint8_t>> cb_presences(static_cast<size_t>(coeff_limit));
+    std::vector<std::vector<uint8_t>> cr_presences(static_cast<size_t>(coeff_limit));
+    for (int pos = 0; pos < coeff_limit; ++pos) {
+        const size_t active = count_active_blocks(spans, pos);
+        if (significance_flags[static_cast<size_t>(pos)] != 0 && active > 0) {
+            auto cb_presence = read_adaptive_coefficient_presence(reader, active, "lossy");
+            if (!cb_presence) {
+                return std::unexpected(cb_presence.error());
+            }
+            cb_presences[static_cast<size_t>(pos)] = std::move(*cb_presence);
+            auto cr_presence = read_adaptive_coefficient_presence(reader, active, "lossy");
+            if (!cr_presence) {
+                return std::unexpected(cr_presence.error());
+            }
+            cr_presences[static_cast<size_t>(pos)] = std::move(*cr_presence);
+        }
+    }
+    auto encoded_size = reader.read_u32();
+    if (!encoded_size) {
+        return std::unexpected(encoded_size.error());
+    }
+    auto encoded = reader.read_bytes(*encoded_size);
+    if (!encoded) {
+        return std::unexpected(encoded.error());
+    }
+    RansDecoder<RANS_PRECISION_BITS> decoder;
+    decoder.init(encoded->data(), encoded->size());
+    if (!decoder.ok()) {
+        return std::unexpected(Error{ErrorCode::RansError, "invalid merged rANS stream header"});
+    }
+    for (int pos = 0; pos < coeff_limit; ++pos) {
+        // rANS is LIFO: the encoder pushes the Cb segment then the
+        // Cr segment, so the decoder pops Cr first, then Cb. The
+        // sign payloads are byte-reader data (not rANS), so they
+        // still apply Cb then Cr in layout order below.
+        auto cr_nonzero = decode_merged_coeff_segment(
+            decoder, spans, pos, tables[static_cast<size_t>(pos)], coding,
+            cr_presences[static_cast<size_t>(pos)], cr_blocks);
+        if (!cr_nonzero) {
+            return std::unexpected(cr_nonzero.error());
+        }
+        auto cb_nonzero = decode_merged_coeff_segment(
+            decoder, spans, pos, tables[static_cast<size_t>(pos)], coding,
+            cb_presences[static_cast<size_t>(pos)], cb_blocks);
+        if (!cb_nonzero) {
+            return std::unexpected(cb_nonzero.error());
+        }
+        auto cb_applied = apply_merged_coeff_signs(
+            reader, spans, pos, coding, cb_presences[static_cast<size_t>(pos)], *cb_nonzero,
+            cb_sign_modes[static_cast<size_t>(pos)], cb_blocks, "lossy");
+        if (!cb_applied) {
+            return std::unexpected(cb_applied.error());
+        }
+        auto cr_applied = apply_merged_coeff_signs(
+            reader, spans, pos, coding, cr_presences[static_cast<size_t>(pos)], *cr_nonzero,
+            cr_sign_modes[static_cast<size_t>(pos)], cr_blocks, "lossy");
+        if (!cr_applied) {
+            return std::unexpected(cr_applied.error());
+        }
+    }
+    if (!decoder.ok()) {
+        return std::unexpected(Error{ErrorCode::RansError, "corrupt merged rANS stream"});
+    }
+    return {};
 }
 
 [[nodiscard]] Result<LossyCoeffTable> read_lossy_coeff_table(
@@ -1594,27 +1927,54 @@ Result<std::vector<uint8_t>> encode_lossy_plane_payload(
 
     const LossyCoeffTable* previous_table = nullptr;
     std::array<size_t, 64> position_stream_bytes{};
-    for (size_t context_index = 0; context_index < tables.size(); ++context_index) {
+    if (config.use_merged_rans_streams) {
+        // #rans: V12 — all tables first (bank above, or sequential
+        // here), then one merged stream section for the whole payload.
+        // No per-position stream exists, so position_stream_bytes
+        // stays zero; stream_bytes is the merged section size.
         if (!config.use_table_bank) {
-            const size_t before = writer.size();
-            auto table_result = write_lossy_coeff_table(writer, tables[context_index], coding.num_symbols, config,
-                                                        previous_table);
-            if (!table_result) {
-                return std::unexpected(table_result.error());
+            for (size_t context_index = 0; context_index < tables.size(); ++context_index) {
+                const size_t before = writer.size();
+                auto table_result = write_lossy_coeff_table(writer, tables[context_index],
+                                                            coding.num_symbols, config,
+                                                            previous_table);
+                if (!table_result) {
+                    return std::unexpected(table_result.error());
+                }
+                table_bytes += writer.size() - before;
+                previous_table = &tables[context_index];
             }
-            table_bytes += writer.size() - before;
-            previous_table = &tables[context_index];
         }
         const size_t before = writer.size();
-        auto write_result = write_coeff_context_stream(writer, streams[context_index],
-                                                       tables[context_index], coding, config);
-        if (!write_result) {
-            return std::unexpected(write_result.error());
+        auto merged_result = write_merged_plane_payload_streams(writer, blocks, spans, tables,
+                                                                streams, coding);
+        if (!merged_result) {
+            return std::unexpected(merged_result.error());
         }
-        const size_t stream_delta = writer.size() - before;
-        stream_bytes += stream_delta;
-        if (context_index < position_stream_bytes.size()) {
-            position_stream_bytes[context_index] = stream_delta;
+        stream_bytes += writer.size() - before;
+    } else {
+        for (size_t context_index = 0; context_index < tables.size(); ++context_index) {
+            if (!config.use_table_bank) {
+                const size_t before = writer.size();
+                auto table_result = write_lossy_coeff_table(writer, tables[context_index], coding.num_symbols, config,
+                                                            previous_table);
+                if (!table_result) {
+                    return std::unexpected(table_result.error());
+                }
+                table_bytes += writer.size() - before;
+                previous_table = &tables[context_index];
+            }
+            const size_t before = writer.size();
+            auto write_result = write_coeff_context_stream(writer, streams[context_index],
+                                                           tables[context_index], coding, config);
+            if (!write_result) {
+                return std::unexpected(write_result.error());
+            }
+            const size_t stream_delta = writer.size() - before;
+            stream_bytes += stream_delta;
+            if (context_index < position_stream_bytes.size()) {
+                position_stream_bytes[context_index] = stream_delta;
+            }
         }
     }
 
@@ -1842,35 +2202,60 @@ Result<std::vector<uint8_t>> encode_lossy_chroma_payload(
 
     const LossyCoeffTable* previous_table = nullptr;
     std::array<size_t, 64> position_stream_bytes{};
-    for (size_t context_index = 0; context_index < tables.size(); ++context_index) {
+    if (config.use_merged_rans_streams) {
+        // #rans: V12 — all tables first (bank above, or sequential
+        // here), then one merged stream section for the whole payload.
         if (!config.use_table_bank) {
-            const size_t before = writer.size();
-            auto table_result = write_lossy_coeff_table(writer, tables[context_index], coding.num_symbols, config,
-                                                        previous_table);
-            if (!table_result) {
-                return std::unexpected(table_result.error());
+            for (size_t context_index = 0; context_index < tables.size(); ++context_index) {
+                const size_t before = writer.size();
+                auto table_result = write_lossy_coeff_table(writer, tables[context_index],
+                                                            coding.num_symbols, config,
+                                                            previous_table);
+                if (!table_result) {
+                    return std::unexpected(table_result.error());
+                }
+                table_bytes += writer.size() - before;
+                previous_table = &tables[context_index];
             }
-            table_bytes += writer.size() - before;
-            previous_table = &tables[context_index];
         }
-        const size_t before_cb = writer.size();
-        auto write_cb = write_coeff_context_stream(writer, cb_streams[context_index],
-                                                   tables[context_index], coding, config);
-        if (!write_cb) {
-            return std::unexpected(write_cb.error());
+        const size_t before = writer.size();
+        auto merged_result = write_merged_chroma_payload_streams(
+            writer, cb_blocks, cr_blocks, spans, tables, cb_streams, cr_streams, coding);
+        if (!merged_result) {
+            return std::unexpected(merged_result.error());
         }
-        const size_t cb_delta = writer.size() - before_cb;
-        stream_bytes += cb_delta;
-        const size_t before_cr = writer.size();
-        auto write_cr = write_coeff_context_stream(writer, cr_streams[context_index],
-                                                   tables[context_index], coding, config);
-        if (!write_cr) {
-            return std::unexpected(write_cr.error());
-        }
-        const size_t cr_delta = writer.size() - before_cr;
-        stream_bytes += cr_delta;
-        if (context_index < position_stream_bytes.size()) {
-            position_stream_bytes[context_index] = cb_delta + cr_delta;
+        stream_bytes += writer.size() - before;
+    } else {
+        for (size_t context_index = 0; context_index < tables.size(); ++context_index) {
+            if (!config.use_table_bank) {
+                const size_t before = writer.size();
+                auto table_result = write_lossy_coeff_table(writer, tables[context_index], coding.num_symbols, config,
+                                                            previous_table);
+                if (!table_result) {
+                    return std::unexpected(table_result.error());
+                }
+                table_bytes += writer.size() - before;
+                previous_table = &tables[context_index];
+            }
+            const size_t before_cb = writer.size();
+            auto write_cb = write_coeff_context_stream(writer, cb_streams[context_index],
+                                                       tables[context_index], coding, config);
+            if (!write_cb) {
+                return std::unexpected(write_cb.error());
+            }
+            const size_t cb_delta = writer.size() - before_cb;
+            stream_bytes += cb_delta;
+            const size_t before_cr = writer.size();
+            auto write_cr = write_coeff_context_stream(writer, cr_streams[context_index],
+                                                       tables[context_index], coding, config);
+            if (!write_cr) {
+                return std::unexpected(write_cr.error());
+            }
+            const size_t cr_delta = writer.size() - before_cr;
+            stream_bytes += cr_delta;
+            if (context_index < position_stream_bytes.size()) {
+                position_stream_bytes[context_index] = cb_delta + cr_delta;
+            }
         }
     }
 
@@ -1917,6 +2302,39 @@ Result<std::vector<DctBlockI16>> decode_lossy_plane_payload(
             return std::unexpected(flags.error());
         }
         sign_modes = std::move(*flags);
+    }
+
+    // #rans: V12 — all tables first (bank or sequential), then one
+    // merged stream section for the whole payload.
+    if (config.use_merged_rans_streams) {
+        std::vector<LossyCoeffTable> tables;
+        tables.reserve(static_cast<size_t>(coeff_limit));
+        if (config.use_table_bank) {
+            auto bank = read_coefficient_table_bank(reader, static_cast<size_t>(coeff_limit),
+                                                    coding.num_symbols, "lossy", coding.offset,
+                                                    coding.split_magnitude_signs);
+            if (!bank) {
+                return std::unexpected(bank.error());
+            }
+            tables = std::move(*bank);
+        } else {
+            std::optional<LossyCoeffTable> previous_table;
+            for (int coeff_index = 0; coeff_index < coeff_limit; ++coeff_index) {
+                auto table = read_lossy_coeff_table(reader, coding, config,
+                                                    previous_table ? &*previous_table : nullptr);
+                if (!table) {
+                    return std::unexpected(table.error());
+                }
+                tables.push_back(*table);
+                previous_table = *table;
+            }
+        }
+        auto merged = read_merged_plane_payload_streams(reader, spans, tables, coding,
+                                                        significance_flags, sign_modes, blocks);
+        if (!merged) {
+            return std::unexpected(merged.error());
+        }
+        return blocks;
     }
 
     if (config.use_table_bank) {
@@ -1998,6 +2416,40 @@ Result<DecodedLossyChromaPayload> decode_lossy_chroma_payload(
     DecodedLossyChromaPayload payload;
     payload.cb_blocks.resize(spans.size());
     payload.cr_blocks.resize(spans.size());
+
+    // #rans: V12 — all tables first (bank or sequential), then one
+    // merged stream section for the whole payload.
+    if (config.use_merged_rans_streams) {
+        std::vector<LossyCoeffTable> tables;
+        tables.reserve(static_cast<size_t>(coeff_limit));
+        if (config.use_table_bank) {
+            auto bank = read_coefficient_table_bank(reader, static_cast<size_t>(coeff_limit),
+                                                    coding.num_symbols, "lossy", coding.offset,
+                                                    coding.split_magnitude_signs);
+            if (!bank) {
+                return std::unexpected(bank.error());
+            }
+            tables = std::move(*bank);
+        } else {
+            std::optional<LossyCoeffTable> previous_table;
+            for (int coeff_index = 0; coeff_index < coeff_limit; ++coeff_index) {
+                auto table = read_lossy_coeff_table(reader, coding, config,
+                                                    previous_table ? &*previous_table : nullptr);
+                if (!table) {
+                    return std::unexpected(table.error());
+                }
+                tables.push_back(*table);
+                previous_table = *table;
+            }
+        }
+        auto merged = read_merged_chroma_payload_streams(
+            reader, spans, tables, coding, significance_flags, cb_sign_modes, cr_sign_modes,
+            payload.cb_blocks, payload.cr_blocks);
+        if (!merged) {
+            return std::unexpected(merged.error());
+        }
+        return payload;
+    }
 
     if (config.use_table_bank) {
         auto tables = read_coefficient_table_bank(reader, static_cast<size_t>(coeff_limit),

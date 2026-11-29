@@ -74,13 +74,16 @@ Result<TileDecodeResult> decode_lossy_tile(std::span<const uint8_t> tile_data,
     // the per-block quant-scale streams after the syntax-flags byte.
     // V8 is V7 plus rANS-coded modes and spans (SPEC 3.2/6).
     // V9 is V8 plus the superblock quant map after the scale streams.
+    // V12 is V11 plus one merged rANS stream per coefficient payload
+    // (SPEC 3.2/6), so it takes every V11 branch below.
     const bool is_v7 = *layout_tag == kLossyTileLayoutTagV7;
     const bool is_v8 = *layout_tag == kLossyTileLayoutTagV8;
     const bool is_v9 = *layout_tag == kLossyTileLayoutTagV9;
     const bool is_v10 = *layout_tag == kLossyTileLayoutTagV10;
     const bool is_v11 = *layout_tag == kLossyTileLayoutTagV11;
-    const bool is_v6_family = *layout_tag == kLossyTileLayoutTagV6 || is_v7 || is_v8 || is_v9 || is_v10 || is_v11;
-    const bool has_scale_streams = is_v7 || is_v8 || is_v9 || is_v10 || is_v11;
+    const bool is_v12 = *layout_tag == kLossyTileLayoutTagV12;
+    const bool is_v6_family = *layout_tag == kLossyTileLayoutTagV6 || is_v7 || is_v8 || is_v9 || is_v10 || is_v11 || is_v12;
+    const bool has_scale_streams = is_v7 || is_v8 || is_v9 || is_v10 || is_v11 || is_v12;
     const bool packed_mode_streams = *layout_tag == kLossyTileLayoutTagV2 ||
                                      *layout_tag == kLossyTileLayoutTagV3 ||
                                      *layout_tag == kLossyTileLayoutTagV4 ||
@@ -94,14 +97,14 @@ Result<TileDecodeResult> decode_lossy_tile(std::span<const uint8_t> tile_data,
     const bool adaptive_coefficient_tables = *layout_tag == kLossyTileLayoutTagV4 ||
                                              *layout_tag == kLossyTileLayoutTagV5 ||
                                              is_v6_family;
-    if (!packed_mode_streams && !raw_mode_streams && !is_v8 && !is_v9 && !is_v10 && !is_v11) {
+    if (!packed_mode_streams && !raw_mode_streams && !is_v8 && !is_v9 && !is_v10 && !is_v11 && !is_v12) {
         return std::unexpected(Error{ErrorCode::DecodeFailed, "unsupported lossy tile layout"});
     }
 
-    // V11: the tile's chroma subsampling comes from the tile header
+    // V11/V12: the tile's chroma subsampling comes from the tile header
     // flag, not from the caller (the caller only knows the image-wide
     // inference, which is meaningless for a mixed file).
-    if (is_v11) {
+    if (is_v11 || is_v12) {
         subsampling = (layer_flags & TILE_CHROMA_420) != 0
             ? ChromaSubsampling::YUV420 : ChromaSubsampling::YUV444;
     }
@@ -185,14 +188,14 @@ Result<TileDecodeResult> decode_lossy_tile(std::span<const uint8_t> tile_data,
         c_scales = std::move(*c);
     }
 
-    // V9/V10 superblock quant map (SPEC 3.2): one sparse list, shared
+    // V9/V10/V11/V12 superblock quant map (SPEC 3.2): one sparse list, shared
     // by luma and chroma, read immediately after the per-block scale
     // streams. Effective scale for a block: its per-block scale when
-    // non-identity, else its superblock's scale, else 1.0. V10 always
-    // carries the map section (it may be empty, count 0); V9 carries
+    // non-identity, else its superblock's scale, else 1.0. V10/V11/V12 always
+    // carry the map section (it may be empty, count 0); V9 carries
     // it because the map is nontrivial there by construction.
     std::vector<uint8_t> superblock_scales;
-    if (is_v9 || is_v10 || is_v11) {
+    if (is_v9 || is_v10 || is_v11 || is_v12) {
         const size_t superblock_count =
             static_cast<size_t>(superblocks_x(blocks_x)) * superblocks_y(blocks_y);
         auto map = read_superblock_quant_map(reader, superblock_count);
@@ -225,10 +228,10 @@ Result<TileDecodeResult> decode_lossy_tile(std::span<const uint8_t> tile_data,
     if (!geometry) {
         return std::unexpected(geometry.error());
     }
-    // V11: the flag is authoritative, so the block dimensions must
+    // V11/V12: the flag is authoritative, so the block dimensions must
     // agree with it (a tile that claims 420 in the flag but carries
     // 444 block counts, or vice versa, is corrupt).
-    if (is_v11 && geometry->subsampling != subsampling) {
+    if ((is_v11 || is_v12) && geometry->subsampling != subsampling) {
         return std::unexpected(Error{ErrorCode::DecodeFailed,
             "V11 tile chroma block dimensions do not match the header subsampling flag"});
     }
@@ -258,14 +261,14 @@ Result<TileDecodeResult> decode_lossy_tile(std::span<const uint8_t> tile_data,
         return modes;
     };
 
-    auto y_modes = (is_v8 || is_v9 || is_v10 || is_v11) ? read_rans_prediction_modes(reader, num_y_blocks, "luma")
+    auto y_modes = (is_v8 || is_v9 || is_v10 || is_v11 || is_v12) ? read_rans_prediction_modes(reader, num_y_blocks, "luma")
                          : packed_mode_streams ? read_packed_prediction_modes(reader, num_y_blocks, "luma")
                                                : read_raw_modes(num_y_blocks, "luma");
     if (!y_modes) {
         return std::unexpected(y_modes.error());
     }
 
-    auto chroma_modes = (is_v8 || is_v9 || is_v10 || is_v11) ? read_rans_prediction_modes(reader, num_c_blocks, "chroma")
+    auto chroma_modes = (is_v8 || is_v9 || is_v10 || is_v11 || is_v12) ? read_rans_prediction_modes(reader, num_c_blocks, "chroma")
                               : packed_mode_streams ? read_packed_prediction_modes(reader, num_c_blocks, "chroma")
                                                     : read_raw_modes(num_c_blocks, "chroma");
     if (!chroma_modes) {
@@ -287,7 +290,7 @@ Result<TileDecodeResult> decode_lossy_tile(std::span<const uint8_t> tile_data,
             return std::unexpected(Error{ErrorCode::DecodeFailed,
                                          "CCLM prediction mode is chroma-only"});
         }
-        if (!is_v10 && !is_v11 && uses_cclm(*chroma_modes)) {
+        if (!is_v10 && !is_v11 && !is_v12 && uses_cclm(*chroma_modes)) {
             return std::unexpected(Error{ErrorCode::DecodeFailed,
                                          "CCLM prediction mode requires layout V10 or V11"});
         }
@@ -310,7 +313,7 @@ Result<TileDecodeResult> decode_lossy_tile(std::span<const uint8_t> tile_data,
     }
 
     std::vector<uint8_t> y_spans(num_y_blocks, 64);
-    if (is_v8 || is_v9 || is_v10 || is_v11) {
+    if (is_v8 || is_v9 || is_v10 || is_v11 || is_v12) {
         auto spans = read_rans_coefficient_spans(reader, num_y_blocks, "luma");
         if (!spans) {
             return std::unexpected(spans.error());
@@ -327,7 +330,7 @@ Result<TileDecodeResult> decode_lossy_tile(std::span<const uint8_t> tile_data,
     }
 
     std::vector<uint8_t> chroma_spans(num_c_blocks, 64);
-    if (is_v8 || is_v9 || is_v10 || is_v11) {
+    if (is_v8 || is_v9 || is_v10 || is_v11 || is_v12) {
         auto spans = read_rans_coefficient_spans(reader, num_c_blocks, "chroma");
         if (!spans) {
             return std::unexpected(spans.error());
@@ -381,6 +384,7 @@ Result<TileDecodeResult> decode_lossy_tile(std::span<const uint8_t> tile_data,
         .elide_single_symbol_streams = elide_single_symbol_streams,
         .use_significance_maps = coefficient_significance_maps,
         .use_adaptive_sign_streams = adaptive_coefficient_signs,
+        .use_merged_rans_streams = is_v12,
         .bit_depth = bit_depth,
     };
 
@@ -417,7 +421,7 @@ Result<TileDecodeResult> decode_lossy_tile(std::span<const uint8_t> tile_data,
         for (uint32_t bx = 0; bx < blocks_x; ++bx) {
             const size_t block_index = static_cast<size_t>(by) * blocks_x + bx;
             float block_scale = has_scale_streams ? y_scales[block_index] : 1.0f;
-            if ((is_v9 || is_v10 || is_v11) && block_scale == 1.0f) {
+            if ((is_v9 || is_v10 || is_v11 || is_v12) && block_scale == 1.0f) {
                 const uint8_t sb = superblock_scale_for(superblock_scales, blocks_x, bx, by);
                 block_scale = QuantTable::kQuantScaleFactors[sb];
             }
@@ -481,7 +485,7 @@ Result<TileDecodeResult> decode_lossy_tile(std::span<const uint8_t> tile_data,
             for (uint32_t bx = 0; bx < chroma_blocks_x; ++bx) {
                 const size_t block_index = static_cast<size_t>(by) * chroma_blocks_x + bx;
                 float block_scale = has_scale_streams ? c_scales[block_index] : 1.0f;
-                if ((is_v9 || is_v10 || is_v11) && block_scale == 1.0f) {
+                if ((is_v9 || is_v10 || is_v11 || is_v12) && block_scale == 1.0f) {
                     // Chroma is luma-block indexed; map to the
                     // top-left covered luma block, as in the encoder.
                     const uint32_t luma_bx =
@@ -578,7 +582,7 @@ Result<TileDecodeResult> decode_lossy_tile(std::span<const uint8_t> tile_data,
             a_steps[i] = *value;
         }
 
-        auto a_modes = (is_v8 || is_v9 || is_v10 || is_v11) ? read_rans_prediction_modes(reader, num_y_blocks, "alpha")
+        auto a_modes = (is_v8 || is_v9 || is_v10 || is_v11 || is_v12) ? read_rans_prediction_modes(reader, num_y_blocks, "alpha")
                              : packed_mode_streams ? read_packed_prediction_modes(reader, num_y_blocks, "alpha")
                                                    : read_raw_modes(num_y_blocks, "alpha");
         if (!a_modes) {
@@ -594,7 +598,7 @@ Result<TileDecodeResult> decode_lossy_tile(std::span<const uint8_t> tile_data,
         }
 
         std::vector<uint8_t> alpha_spans(num_y_blocks, 64);
-        if (is_v8 || is_v9 || is_v10 || is_v11) {
+        if (is_v8 || is_v9 || is_v10 || is_v11 || is_v12) {
             auto spans = read_rans_coefficient_spans(reader, num_y_blocks, "alpha");
             if (!spans) {
                 return std::unexpected(spans.error());

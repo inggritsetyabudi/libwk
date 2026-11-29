@@ -10,8 +10,11 @@
 #include <vector>
 
 #include "../src/core/cclm.h"
+#include "../src/core/common.h"
 #include "../src/core/container.h"
+#include "../src/core/mode_span_rans.h"
 #include "../src/core/mode_stream.h"
+#include "../src/core/predict.h"
 #include "wk/wk.hpp"
 
 using namespace wk;
@@ -167,7 +170,32 @@ TEST(CclmTest, RoundtripCorrelatedImageUsesV10AndDecodes) {
                          (static_cast<uint32_t>(payload[274]) << 8) |
                          (static_cast<uint32_t>(payload[275]) << 16) |
                          (static_cast<uint32_t>(payload[276]) << 24);
-    EXPECT_EQ(tag, kLossyTileLayoutTagV10) << "correlated chroma must select CCLM (V10)";
+    // V12 is V10 with the merged coefficient streams: either tag
+    // means the tile is in the CCLM layout family. The tag alone
+    // does not prove CCLM (V12 can also occur without it), so the
+    // chroma mode stream is checked for a mode-14 block below.
+    EXPECT_TRUE(tag == kLossyTileLayoutTagV10 || tag == kLossyTileLayoutTagV12)
+        << "correlated chroma must select CCLM (V10 or V12)";
+    if (tag == kLossyTileLayoutTagV10 || tag == kLossyTileLayoutTagV12) {
+        // Walk to the mode streams: header + quant + dims + tag +
+        // flags, then the two scale streams and the superblock map.
+        size_t offset = 9 + 256 + 8 + 4 + 1;
+        for (int stream = 0; stream < 2; ++stream) {
+            const uint16_t count = read_le16(payload.data() + offset);
+            offset += 2 + static_cast<size_t>(count) * 3;
+        }
+        const uint16_t map_count = read_le16(payload.data() + offset);
+        offset += 2 + static_cast<size_t>(map_count) * 3;
+        ByteReader reader(std::span<const uint8_t>(payload.data() + offset,
+                                                   payload.size() - offset));
+        auto y_modes = read_rans_prediction_modes(reader, 64, "luma");
+        ASSERT_TRUE(y_modes.has_value()) << y_modes.error().message;
+        auto chroma_modes = read_rans_prediction_modes(reader, 64, "chroma");
+        ASSERT_TRUE(chroma_modes.has_value()) << chroma_modes.error().message;
+        const bool any_cclm = std::any_of(chroma_modes->begin(), chroma_modes->end(),
+                                          [](PredMode m) { return m == PredMode::CCLM; });
+        EXPECT_TRUE(any_cclm) << "chroma mode stream must contain a CCLM block";
+    }
     auto decoded = decode(*encoded);
     ASSERT_TRUE(decoded.has_value()) << decoded.error().message;
     double sse = 0;

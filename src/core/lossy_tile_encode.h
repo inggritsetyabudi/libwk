@@ -31,6 +31,7 @@ struct TileEncodeResult {
     TileStats stats;  // filled only when the caller passes a stats sink
     ChromaSubsampling subsampling = ChromaSubsampling::YUV444;
     bool is_v11 = false;  // written with the V11 layout tag (see below)
+    bool is_v12 = false;  // written with the V12 layout tag (merged rANS streams)
 };
 
 Result<TileEncodeResult> encode_lossy_tile(
