@@ -380,17 +380,21 @@ Result<Image> decode_lossy_region(const WkFile& file, size_t tile_begin, size_t 
     if (!subsampling) return std::unexpected(subsampling.error());
 
     // A file is mixed (per-tile subsampling) when any tile uses the
-    // V11 or V12 layout. Legacy files take the old path below, so they decode
-    // bit-identically (one global upsample); mixed files composite
-    // chroma at full resolution, upsampling each 420 tile to its own
-    // region (SPEC v0.2.6).
+    // V11, V12, or V13 layout. Legacy files take the old path below,
+    // so they decode bit-identically (one global upsample); mixed
+    // files composite chroma at full resolution, upsampling each 420
+    // tile to its own region (SPEC v0.2.6). V13 is V12 plus tilted
+    // tables, so it takes the mixed path exactly like V12: without
+    // it a V13-420 tile would be composited with the global
+    // subsampling and corrupt the chroma planes.
     bool has_v11_tile = false;
     for (size_t i = tile_begin; i < tile_end; ++i) {
         TileHeader tile_header;
         auto tile_data = tile_payload_view(file.tile_chunks[i], tile_header);
         if (!tile_data) return std::unexpected(tile_data.error());
         if (peek_lossy_layout_tag(*tile_data) == kLossyTileLayoutTagV11 ||
-            peek_lossy_layout_tag(*tile_data) == kLossyTileLayoutTagV12) {
+            peek_lossy_layout_tag(*tile_data) == kLossyTileLayoutTagV12 ||
+            peek_lossy_layout_tag(*tile_data) == kLossyTileLayoutTagV13) {
             has_v11_tile = true;
             break;
         }

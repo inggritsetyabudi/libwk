@@ -32,6 +32,7 @@ struct TileEncodeResult {
     ChromaSubsampling subsampling = ChromaSubsampling::YUV444;
     bool is_v11 = false;  // written with the V11 layout tag (see below)
     bool is_v12 = false;  // written with the V12 layout tag (merged rANS streams)
+    bool is_v13 = false;  // written with the V13 layout tag (tilted tables)
 };
 
 Result<TileEncodeResult> encode_lossy_tile(

@@ -65,6 +65,12 @@ struct LossyCoeffStreamConfig {
     // not apply to the merged stream (an elided position's symbols
     // code at ~0 bits there).
     bool use_merged_rans_streams = false;
+    // #tilt: tilt the magnitude tables by causal prefix energy (V13).
+    // Only meaningful together with use_merged_rans_streams: the
+    // tilted table is selected per symbol inside the merged stream.
+    // tilt_plane_group selects the plane group: 0 = luma, 1 = chroma.
+    bool use_tilted_tables = false;
+    int tilt_plane_group = 0;
     // Bit depth of the image being coded (8, 10 or 12). Drives the
     // coefficient symbol range via coeff_symbol_offset().
     uint8_t bit_depth = 8;
