@@ -19,7 +19,6 @@
 #include <unordered_map>
 #include <algorithm>
 #include <cstring>
-#include <limits>
 #include <optional>
 
 namespace wk {
@@ -208,52 +207,476 @@ static inline uint8_t predict_pixel(LosslessPred mode, uint8_t l, uint8_t t,
 
 
 
-// Encodes the non-palette path for one predictor: per channel,
-// residuals -> adaptive rANS table -> rANS stream, appended to
-// `out`. Used by the predictor selection (measure each candidate,
-// keep the smallest) so the winner's bytes are already encoded.
-static Result<void> encode_nonpalette_channels(const uint8_t* transformed,
-                                               uint32_t width, uint32_t height,
-                                               size_t pixel_count,
-                                               LosslessPred pred_mode,
-                                               ByteWriter& out) {
+// #best: gradient class from the causal reconstructed neighbours of
+// the same channel (SPEC v0.2.12 Section 3.3 item 5). The class models
+// the *width* of the residual distribution, not its value.
+static inline int grad_class(uint8_t l, uint8_t t, uint8_t tl) {
+    const int g = std::abs(static_cast<int>(l) - static_cast<int>(tl)) +
+                  std::abs(static_cast<int>(t) - static_cast<int>(tl));
+    return g == 0 ? 0 : g == 1 ? 1 : g <= 3 ? 2 : g <= 7 ? 3 :
+           g <= 15 ? 4 : g <= 31 ? 5 : g <= 63 ? 6 : 7;
+}
+
+// #best: XCH class from the signed channel-0 residual at the same pixel
+// (SPEC v0.2.12 Section 3.3 item 5). 0 for a zero residual; 1-7 for
+// positive residuals in |r| bins 1-8, 9-16, ..., 49+; 8-14 for the same
+// bins with negative sign.
+static inline int xch_class(uint8_t res_ch0) {
+    const int sr = res_ch0 < 128 ? res_ch0 : res_ch0 - 256;
+    if (sr == 0) return 0;
+    int bin = (std::abs(sr) - 1) / 8;
+    if (bin > 6) bin = 6;
+    return sr > 0 ? 1 + bin : 8 + bin;
+}
+
+// Residuals of one predictor for all four channels, raster order.
+using LosslessResiduals = std::array<std::vector<uint8_t>, 4>;
+
+static void compute_residuals(const uint8_t* transformed, uint32_t width,
+                              uint32_t height, LosslessPred pred_mode,
+                              LosslessResiduals& out) {
+    const size_t pixel_count = static_cast<size_t>(width) * height;
     for (int ch = 0; ch < 4; ch++) {
-        std::vector<uint8_t> residuals(pixel_count);
+        out[ch].assign(pixel_count, 0);
         for (uint32_t y = 0; y < height; y++) {
             for (uint32_t x = 0; x < width; x++) {
-                size_t idx = y * width + x;
-                uint8_t val = transformed[idx * 4 + ch];
-                uint8_t l  = (x > 0) ? transformed[(idx - 1) * 4 + ch] : 0;
-                uint8_t t  = (y > 0) ? transformed[(idx - width) * 4 + ch] : 0;
-                uint8_t tr = (y > 0 && x < width - 1) ?
-                              transformed[(idx - width + 1) * 4 + ch] : t;
-                uint8_t tl = (y > 0 && x > 0) ?
-                              transformed[(idx - width - 1) * 4 + ch] : 0;
-                uint8_t predicted = predict_pixel(pred_mode, l, t, tr, tl);
-                residuals[idx] = static_cast<uint8_t>((val - predicted) & 0xFF);
+                const size_t idx = static_cast<size_t>(y) * width + x;
+                const uint8_t val = transformed[idx * 4 + ch];
+                const uint8_t l = (x > 0) ? transformed[(idx - 1) * 4 + ch] : 0;
+                const uint8_t t = (y > 0) ? transformed[(idx - width) * 4 + ch] : 0;
+                const uint8_t tr = (y > 0 && x < width - 1) ?
+                    transformed[(idx - width + 1) * 4 + ch] : t;
+                const uint8_t tl = (y > 0 && x > 0) ?
+                    transformed[(idx - width - 1) * 4 + ch] : 0;
+                out[ch][idx] = static_cast<uint8_t>(
+                    (val - predict_pixel(pred_mode, l, t, tr, tl)) & 0xFF);
             }
         }
-        uint32_t counts[256] = {};
-        for (size_t i = 0; i < pixel_count; i++) {
-            counts[residuals[i]]++;
-        }
-        RansTable<RANS_PRECISION_BITS> table;
-        table.build_from_counts(counts, 256);
-        // Adaptive table encoding (Slice 3): picks the smallest of
-        // single-symbol / sparse / dense forms instead of raw
-        // 256 x uint16. Never more than ~5 B worse per channel.
-        auto table_r = write_coefficient_table(out, table, 256, nullptr);
-        if (!table_r) return std::unexpected(table_r.error());
-        RansEncoder<RANS_PRECISION_BITS> enc;
-        enc.init();
-        for (size_t i = pixel_count; i > 0; i--) {
-            enc.encode(table, residuals[i - 1]);
-        }
-        auto encoded = enc.finish();
-        out.write_u32(static_cast<uint32_t>(encoded.size()));
-        out.write_bytes(encoded);
+    }
+}
+
+// One rANS stream: adaptive frequency table + u32 length + payload
+// (symbols encoded in reverse order, decoded forward). An empty symbol
+// list writes a uniform table and the 4-byte encoder state, exactly as
+// the prototype did for empty RLE value streams.
+static Result<void> write_rans_stream(ByteWriter& out, const uint8_t* symbols,
+                                      size_t n) {
+    uint32_t counts[256] = {};
+    for (size_t i = 0; i < n; i++) counts[symbols[i]]++;
+    RansTable<RANS_PRECISION_BITS> table;
+    table.build_from_counts(counts, 256);
+    // Adaptive table encoding (Slice 3): picks the smallest of
+    // single-symbol / sparse / dense forms instead of raw
+    // 256 x uint16. Never more than ~5 B worse per channel.
+    auto table_r = write_coefficient_table(out, table, 256, nullptr);
+    if (!table_r) return std::unexpected(table_r.error());
+    RansEncoder<RANS_PRECISION_BITS> enc;
+    enc.init();
+    for (size_t i = n; i > 0; i--) enc.encode(table, symbols[i - 1]);
+    auto encoded = enc.finish();
+    out.write_u32(static_cast<uint32_t>(encoded.size()));
+    out.write_bytes(encoded);
+    return {};
+}
+
+// Reads one (table + u32 length + payload) unit. The returned span
+// points into the caller's input.
+struct RansStreamBlob {
+    RansTable<RANS_PRECISION_BITS> table;
+    std::span<const uint8_t> data;
+};
+
+static Result<RansStreamBlob> read_rans_stream(ByteReader& reader,
+                                               std::string_view label) {
+    RansTable<RANS_PRECISION_BITS> table;
+    // #m3: lossless never writes tag 7; limit/split only matter for
+    // rebuilding parametric entries, so the 256-symbol range is
+    // expressed as split limit 255.
+    auto table_r = read_coefficient_table(reader, 256, label, 255, true);
+    if (!table_r) return std::unexpected(table_r.error());
+    table = std::move(*table_r);
+    auto len_r = reader.read_u32();
+    if (!len_r) return std::unexpected(len_r.error());
+    auto data_r = reader.read_bytes(*len_r);
+    if (!data_r) return std::unexpected(data_r.error());
+    return RansStreamBlob{std::move(table), *data_r};
+}
+
+// PLAIN path data (SPEC Section 3.3 item 3): one rANS stream per channel.
+static Result<void> encode_plain_data(const LosslessResiduals& res,
+                                      ByteWriter& out) {
+    for (int ch = 0; ch < 4; ch++) {
+        auto r = write_rans_stream(out, res[ch].data(), res[ch].size());
+        if (!r) return std::unexpected(r.error());
     }
     return {};
+}
+
+// GC1 data for one channel (SPEC v0.2.12 Section 3.3 item 5): one
+// presence bitmap byte, then one rANS stream per present class.
+static Result<void> encode_gc1_channel(const uint8_t* transformed,
+                                       const std::vector<uint8_t>& res,
+                                       uint32_t width, uint32_t height,
+                                       int ch, ByteWriter& out) {
+    std::array<std::vector<uint8_t>, 8> cls;
+    uint8_t bitmap = 0;
+    for (uint32_t y = 0; y < height; y++) {
+        for (uint32_t x = 0; x < width; x++) {
+            const size_t idx = static_cast<size_t>(y) * width + x;
+            const uint8_t l = (x > 0) ? transformed[(idx - 1) * 4 + ch] : 0;
+            const uint8_t t = (y > 0) ? transformed[(idx - width) * 4 + ch] : 0;
+            const uint8_t tl = (y > 0 && x > 0) ?
+                transformed[(idx - width - 1) * 4 + ch] : 0;
+            const int c = grad_class(l, t, tl);
+            bitmap |= static_cast<uint8_t>(1u << c);
+            cls[c].push_back(res[idx]);
+        }
+    }
+    out.write_u8(bitmap);
+    for (int c = 0; c < 8; c++) {
+        if ((bitmap & (1u << c)) == 0) continue;
+        auto r = write_rans_stream(out, cls[c].data(), cls[c].size());
+        if (!r) return std::unexpected(r.error());
+    }
+    return {};
+}
+
+// GC1 data for all four channels.
+static Result<void> encode_gc1_data(const uint8_t* transformed,
+                                    const LosslessResiduals& res,
+                                    uint32_t width, uint32_t height,
+                                    ByteWriter& out) {
+    for (int ch = 0; ch < 4; ch++) {
+        auto r = encode_gc1_channel(transformed, res[ch], width, height, ch, out);
+        if (!r) return std::unexpected(r.error());
+    }
+    return {};
+}
+
+// XCH data for channel 2 (SPEC v0.2.12 Section 3.3 item 5): a 2-byte
+// presence bitmap (bits 0-14), then one rANS stream per present class.
+static Result<void> encode_xch_ch2(const std::vector<uint8_t>& res_ch0,
+                                   const std::vector<uint8_t>& res_ch2,
+                                   ByteWriter& out) {
+    std::array<std::vector<uint8_t>, 15> cls;
+    uint16_t bitmap = 0;
+    for (size_t k = 0; k < res_ch0.size(); k++) {
+        const int c = xch_class(res_ch0[k]);
+        bitmap |= static_cast<uint16_t>(1u << c);
+        cls[c].push_back(res_ch2[k]);
+    }
+    out.write_u16(bitmap);
+    for (int c = 0; c < 15; c++) {
+        if ((bitmap & (1u << c)) == 0) continue;
+        auto r = write_rans_stream(out, cls[c].data(), cls[c].size());
+        if (!r) return std::unexpected(r.error());
+    }
+    return {};
+}
+
+// COMB2 data: GC1 for channels 0, 1, 3 plus the smaller of GC1/XCH for
+// channel 2, all with the GC1-winning predictor. Returns the bytes and
+// whether channel 2 took the XCH form.
+struct Comb2Data {
+    std::vector<uint8_t> bytes;
+    bool ch2_is_xch = false;
+};
+
+static Result<Comb2Data> encode_comb2_data(const uint8_t* transformed,
+                                           const LosslessResiduals& res,
+                                           uint32_t width, uint32_t height) {
+    ByteWriter out;
+    for (int ch : {0, 1, 3}) {
+        auto r = encode_gc1_channel(transformed, res[ch], width, height, ch, out);
+        if (!r) return std::unexpected(r.error());
+    }
+    ByteWriter gc2;
+    auto r1 = encode_gc1_channel(transformed, res[2], width, height, 2, gc2);
+    if (!r1) return std::unexpected(r1.error());
+    ByteWriter xc2;
+    auto r2 = encode_xch_ch2(res[0], res[2], xc2);
+    if (!r2) return std::unexpected(r2.error());
+    const bool use_xch = xc2.size() < gc2.size();
+    out.write_bytes(use_xch ? xc2.finish() : gc2.finish());
+    return Comb2Data{out.finish(), use_xch};
+}
+
+// RLE data (SPEC v0.2.12 Section 3.3 item 5): per channel, a run stream
+// then a value stream. Run tokens: 255 = escape (adds 255 to the
+// pending run); any other token ends the run with that many zeros.
+static Result<void> encode_rle_data(const LosslessResiduals& res,
+                                    ByteWriter& out) {
+    for (int ch = 0; ch < 4; ch++) {
+        std::vector<uint8_t> runs;
+        std::vector<uint8_t> vals;
+        size_t rl = 0;
+        for (uint8_t r : res[ch]) {
+            if (r == 0) {
+                rl++;
+                continue;
+            }
+            while (rl >= 255) {
+                runs.push_back(255);
+                rl -= 255;
+            }
+            runs.push_back(static_cast<uint8_t>(rl));
+            vals.push_back(r);
+            rl = 0;
+        }
+        if (rl > 0) {
+            while (rl >= 255) {
+                runs.push_back(255);
+                rl -= 255;
+            }
+            runs.push_back(static_cast<uint8_t>(rl));
+        }
+        auto rr = write_rans_stream(out, runs.data(), runs.size());
+        if (!rr) return std::unexpected(rr.error());
+        auto vr = write_rans_stream(out, vals.data(), vals.size());
+        if (!vr) return std::unexpected(vr.error());
+    }
+    return {};
+}
+
+// Reconstructs one channel from its residuals into the transformed
+// buffer (same neighbour rules as the legacy decoder loop).
+static void reconstruct_channel(uint8_t* transformed,
+                                const std::vector<uint8_t>& residuals,
+                                uint32_t width, uint32_t height, int ch,
+                                LosslessPred pred_mode) {
+    for (uint32_t y = 0; y < height; y++) {
+        for (uint32_t x = 0; x < width; x++) {
+            const size_t idx = static_cast<size_t>(y) * width + x;
+            const uint8_t l = (x > 0) ? transformed[(idx - 1) * 4 + ch] : 0;
+            const uint8_t t = (y > 0) ? transformed[(idx - width) * 4 + ch] : 0;
+            const uint8_t tr = (y > 0 && x < width - 1) ?
+                transformed[(idx - width + 1) * 4 + ch] : t;
+            const uint8_t tl = (y > 0 && x > 0) ?
+                transformed[(idx - width - 1) * 4 + ch] : 0;
+            transformed[idx * 4 + ch] = static_cast<uint8_t>(
+                (residuals[idx] +
+                 predict_pixel(pred_mode, l, t, tr, tl)) & 0xFF);
+        }
+    }
+}
+
+// Decodes one GC1 channel (bitmap + class streams) in a single raster
+// pass. If res_out is non-null, each decoded residual is also stored
+// there (needed by COMB2-X for channel 0).
+static Result<void> decode_gc1_channel(ByteReader& reader,
+                                       uint8_t* transformed, uint32_t width,
+                                       uint32_t height, int ch,
+                                       LosslessPred pred_mode,
+                                       std::vector<uint8_t>* res_out) {
+    auto bitmap_r = reader.read_u8();
+    if (!bitmap_r) return std::unexpected(bitmap_r.error());
+    const uint8_t bitmap = *bitmap_r;
+    std::array<RansTable<RANS_PRECISION_BITS>, 8> tables;
+    std::array<RansDecoder<RANS_PRECISION_BITS>, 8> decs;
+    std::array<bool, 8> present{};
+    for (int c = 0; c < 8; c++) {
+        if ((bitmap & (1u << c)) == 0) continue;
+        auto blob_r = read_rans_stream(reader, "lossless-best");
+        if (!blob_r) return std::unexpected(blob_r.error());
+        tables[c] = std::move(blob_r->table);
+        decs[c].init(blob_r->data.data(), blob_r->data.size());
+        if (!decs[c].ok()) {
+            return std::unexpected(Error{ErrorCode::RansError,
+                "invalid rANS stream header"});
+        }
+        present[c] = true;
+    }
+    for (uint32_t y = 0; y < height; y++) {
+        for (uint32_t x = 0; x < width; x++) {
+            const size_t idx = static_cast<size_t>(y) * width + x;
+            const uint8_t l = (x > 0) ? transformed[(idx - 1) * 4 + ch] : 0;
+            const uint8_t t = (y > 0) ? transformed[(idx - width) * 4 + ch] : 0;
+            const uint8_t tl = (y > 0 && x > 0) ?
+                transformed[(idx - width - 1) * 4 + ch] : 0;
+            const int c = grad_class(l, t, tl);
+            if (!present[c]) {
+                return std::unexpected(Error{ErrorCode::LosslessError,
+                    "GC1 pixel class has no stream"});
+            }
+            const uint8_t res =
+                static_cast<uint8_t>(decs[c].decode(tables[c]));
+            if (!decs[c].ok()) {
+                return std::unexpected(Error{ErrorCode::RansError,
+                    "corrupt rANS stream"});
+            }
+            if (res_out != nullptr) res_out->push_back(res);
+            const uint8_t tr = (y > 0 && x < width - 1) ?
+                transformed[(idx - width + 1) * 4 + ch] : t;
+            transformed[idx * 4 + ch] = static_cast<uint8_t>(
+                (res + predict_pixel(pred_mode, l, t, tr, tl)) & 0xFF);
+        }
+    }
+    return {};
+}
+
+// Decodes one BEST payload (transform-flags bit 2 set). The reader is
+// positioned after the path byte. Returns the full RGBA raster.
+static Result<std::vector<uint8_t>> decode_best_payload(
+    ByteReader& reader, uint32_t width, uint32_t height,
+    LosslessPred pred_mode, LosslessBestPath path) {
+    const size_t pixel_count = static_cast<size_t>(width) * height;
+    std::vector<uint8_t> transformed(pixel_count * 4);
+
+    if (path == LosslessBestPath::PLAIN) {
+        LosslessResiduals res;
+        for (int ch = 0; ch < 4; ch++) {
+            auto blob_r = read_rans_stream(reader, "lossless-best");
+            if (!blob_r) return std::unexpected(blob_r.error());
+            RansDecoder<RANS_PRECISION_BITS> dec;
+            dec.init(blob_r->data.data(), blob_r->data.size());
+            if (!dec.ok()) {
+                return std::unexpected(Error{ErrorCode::RansError,
+                    "invalid rANS stream header"});
+            }
+            res[ch].resize(pixel_count);
+            for (size_t i = 0; i < pixel_count; i++) {
+                res[ch][i] =
+                    static_cast<uint8_t>(dec.decode(blob_r->table));
+                if (!dec.ok()) {
+                    return std::unexpected(Error{ErrorCode::RansError,
+                        "corrupt rANS stream"});
+                }
+            }
+        }
+        for (int ch = 0; ch < 4; ch++) {
+            reconstruct_channel(transformed.data(), res[ch], width, height,
+                                ch, pred_mode);
+        }
+        undo_subtract_green(transformed.data(), width, height);
+        return transformed;
+    }
+
+    if (path == LosslessBestPath::GC1 || path == LosslessBestPath::COMB2_G) {
+        for (int ch = 0; ch < 4; ch++) {
+            auto r = decode_gc1_channel(reader, transformed.data(), width,
+                                        height, ch, pred_mode, nullptr);
+            if (!r) return std::unexpected(r.error());
+        }
+        undo_subtract_green(transformed.data(), width, height);
+        return transformed;
+    }
+
+    if (path == LosslessBestPath::COMB2_X) {
+        std::vector<uint8_t> res_ch0;
+        res_ch0.reserve(pixel_count);
+        for (int ch : {0, 1, 3}) {
+            auto r = decode_gc1_channel(reader, transformed.data(), width,
+                                        height, ch, pred_mode,
+                                        ch == 0 ? &res_ch0 : nullptr);
+            if (!r) return std::unexpected(r.error());
+        }
+        auto bitmap_r = reader.read_u16();
+        if (!bitmap_r) return std::unexpected(bitmap_r.error());
+        const uint16_t bitmap = *bitmap_r;
+        if ((bitmap & 0x8000u) != 0) {
+            return std::unexpected(Error{ErrorCode::LosslessError,
+                "XCH class bitmap has bit 15 set"});
+        }
+        std::array<RansTable<RANS_PRECISION_BITS>, 15> tables;
+        std::array<RansDecoder<RANS_PRECISION_BITS>, 15> decs;
+        std::array<bool, 15> present{};
+        for (int c = 0; c < 15; c++) {
+            if ((bitmap & (1u << c)) == 0) continue;
+            auto blob_r = read_rans_stream(reader, "lossless-best");
+            if (!blob_r) return std::unexpected(blob_r.error());
+            tables[c] = std::move(blob_r->table);
+            decs[c].init(blob_r->data.data(), blob_r->data.size());
+            if (!decs[c].ok()) {
+                return std::unexpected(Error{ErrorCode::RansError,
+                    "invalid rANS stream header"});
+            }
+            present[c] = true;
+        }
+        std::vector<uint8_t> res_ch2(pixel_count);
+        for (size_t k = 0; k < pixel_count; k++) {
+            const int c = xch_class(res_ch0[k]);
+            if (!present[c]) {
+                return std::unexpected(Error{ErrorCode::LosslessError,
+                    "XCH pixel class has no stream"});
+            }
+            res_ch2[k] = static_cast<uint8_t>(decs[c].decode(tables[c]));
+            if (!decs[c].ok()) {
+                return std::unexpected(Error{ErrorCode::RansError,
+                    "corrupt rANS stream"});
+            }
+        }
+        reconstruct_channel(transformed.data(), res_ch2, width, height, 2,
+                            pred_mode);
+        undo_subtract_green(transformed.data(), width, height);
+        return transformed;
+    }
+
+    // RLE.
+    LosslessResiduals res;
+    for (int ch = 0; ch < 4; ch++) {
+        auto runs_r = read_rans_stream(reader, "lossless-best");
+        if (!runs_r) return std::unexpected(runs_r.error());
+        auto vals_r = read_rans_stream(reader, "lossless-best");
+        if (!vals_r) return std::unexpected(vals_r.error());
+        RansDecoder<RANS_PRECISION_BITS> runs_dec;
+        runs_dec.init(runs_r->data.data(), runs_r->data.size());
+        if (!runs_dec.ok()) {
+            return std::unexpected(Error{ErrorCode::RansError,
+                "invalid rANS stream header"});
+        }
+        RansDecoder<RANS_PRECISION_BITS> vals_dec;
+        vals_dec.init(vals_r->data.data(), vals_r->data.size());
+        if (!vals_dec.ok()) {
+            return std::unexpected(Error{ErrorCode::RansError,
+                "invalid rANS stream header"});
+        }
+        res[ch].reserve(pixel_count);
+        size_t pend = 0;
+        size_t run_tokens = 0;
+        // A run token is either an escape (255) or the end of a run;
+        // each non-escape token is followed by at most one value (except
+        // a trailing run), and each escape accounts for 255 zeros, so
+        // the token count is bounded — a stream that decodes to an
+        // unbounded run of escapes from a 4-byte rANS state
+        // (single-symbol table) cannot loop forever.
+        const size_t kMaxRunTokens = pixel_count + pixel_count / 255 + 2;
+        while (res[ch].size() < pixel_count) {
+            if (++run_tokens > kMaxRunTokens) {
+                return std::unexpected(Error{ErrorCode::LosslessError,
+                    "RLE run-token count exceeds tile"});
+            }
+            const int tok = runs_dec.decode(runs_r->table);
+            if (!runs_dec.ok()) {
+                return std::unexpected(Error{ErrorCode::RansError,
+                    "corrupt RLE run stream"});
+            }
+            if (tok == 255) {
+                pend += 255;
+                continue;
+            }
+            const size_t zeros = pend + static_cast<size_t>(tok);
+            pend = 0;
+            if (zeros > pixel_count - res[ch].size()) {
+                return std::unexpected(Error{ErrorCode::LosslessError,
+                    "RLE run exceeds tile"});
+            }
+            res[ch].insert(res[ch].end(), zeros, 0);
+            if (res[ch].size() < pixel_count) {
+                const int v = vals_dec.decode(vals_r->table);
+                if (!vals_dec.ok()) {
+                    return std::unexpected(Error{ErrorCode::RansError,
+                        "corrupt RLE value stream"});
+                }
+                res[ch].push_back(static_cast<uint8_t>(v));
+            }
+        }
+    }
+    for (int ch = 0; ch < 4; ch++) {
+        reconstruct_channel(transformed.data(), res[ch], width, height, ch,
+                            pred_mode);
+    }
+    undo_subtract_green(transformed.data(), width, height);
+    return transformed;
 }
 
 std::optional<std::vector<uint8_t>> lossless_encode_palette(
@@ -307,28 +730,87 @@ Result<std::vector<uint8_t>> lossless_encode(
     std::vector<uint8_t> palette_payload =
         palette_possible ? std::move(*palette_payload_opt) : std::vector<uint8_t>{};
 
-    // Predictor selection: measure the true coded size of the top-3
-    // candidates and keep the smallest. Ranking from
-    // tools/lossless_gap_diag (2026-11-15): MED, SELECT, CLAMP_ADD are
-    // the top 3 on every benchmark photo by a clear margin; the rest
-    // are 5-15% worse. The winner's bytes are already encoded, so there
-    // is no re-encode.
-    LosslessPred pred_mode = LosslessPred::SELECT;
-    std::vector<uint8_t> nonpalette_payload;
-    {
-        size_t best_size = std::numeric_limits<size_t>::max();
-        for (LosslessPred cand : {LosslessPred::SELECT, LosslessPred::MED,
-                                  LosslessPred::CLAMP_ADD}) {
-            ByteWriter cand_out;
-            auto enc_r = encode_nonpalette_channels(transformed.data(), width, height,
-                                                    pixel_count, cand, cand_out);
-            if (!enc_r) return std::unexpected(enc_r.error());
-            if (cand_out.size() < best_size) {
-                best_size = cand_out.size();
-                pred_mode = cand;
-                nonpalette_payload = cand_out.finish();
-            }
+    // #best: BEST path selection. Measure the true coded size of the
+    // top-3 predictors (SELECT/MED/CLAMP_ADD, the top 3 on every
+    // benchmark photo by a clear margin — tools/lossless_gap_diag,
+    // 2026-11-15; the rest are 5-15% worse) for the PLAIN, GC1 and
+    // RLE coders, then COMB2 with the GC1-winning predictor, and keep
+    // the smallest total per tile (winning-only, SPEC v0.2.12 Section
+    // 3.3 item 4). The winner's bytes are already encoded, so there is
+    // no re-encode. A PLAIN win writes the legacy payload (no path
+    // byte, no flags bit 2); a BEST win adds one path byte.
+    static constexpr LosslessPred kBestPreds[3] = {
+        LosslessPred::SELECT, LosslessPred::MED, LosslessPred::CLAMP_ADD};
+    std::array<LosslessResiduals, 3> res_by_pred;
+    for (int pi = 0; pi < 3; pi++) {
+        compute_residuals(transformed.data(), width, height, kBestPreds[pi],
+                          res_by_pred[pi]);
+    }
+    std::vector<uint8_t> plain_data[3];
+    std::vector<uint8_t> gc1_data[3];
+    for (int pi = 0; pi < 3; pi++) {
+        ByteWriter plain_out;
+        auto pr = encode_plain_data(res_by_pred[pi], plain_out);
+        if (!pr) return std::unexpected(pr.error());
+        plain_data[pi] = plain_out.finish();
+        ByteWriter gc1_out;
+        auto gr = encode_gc1_data(transformed.data(), res_by_pred[pi],
+                                  width, height, gc1_out);
+        if (!gr) return std::unexpected(gr.error());
+        gc1_data[pi] = gc1_out.finish();
+    }
+    auto argmin_size = [](const std::vector<uint8_t>* arr, int n) {
+        int best = 0;
+        for (int i = 1; i < n; i++) {
+            if (arr[i].size() < arr[best].size()) best = i;
         }
+        return best;
+    };
+    const int best_pi = argmin_size(plain_data, 3);
+    const int best_gpi = argmin_size(gc1_data, 3);
+    // RLE uses the PLAIN-winning predictor (prototype definition).
+    ByteWriter rle_out;
+    auto rr = encode_rle_data(res_by_pred[best_pi], rle_out);
+    if (!rr) return std::unexpected(rr.error());
+    const std::vector<uint8_t> rle_data = rle_out.finish();
+    // COMB2 uses the GC1-winning predictor (prototype definition).
+    auto comb2_r = encode_comb2_data(transformed.data(), res_by_pred[best_gpi],
+                                     width, height);
+    if (!comb2_r) return std::unexpected(comb2_r.error());
+    const Comb2Data comb2 = std::move(*comb2_r);
+
+    // Candidate totals: PLAIN pays no path byte; every BEST path pays
+    // one. Ties prefer PLAIN, then GC1, then COMB2, then RLE.
+    LosslessPred pred_mode = kBestPreds[best_pi];
+    LosslessBestPath best_path = LosslessBestPath::PLAIN;
+    std::vector<uint8_t> nonpalette_payload = plain_data[best_pi];
+    size_t best_total = plain_data[best_pi].size();
+    if (gc1_data[best_gpi].size() + 1 < best_total) {
+        best_total = gc1_data[best_gpi].size() + 1;
+        best_path = LosslessBestPath::GC1;
+        pred_mode = kBestPreds[best_gpi];
+        nonpalette_payload = gc1_data[best_gpi];
+    }
+    if (comb2.bytes.size() + 1 < best_total) {
+        best_total = comb2.bytes.size() + 1;
+        best_path = comb2.ch2_is_xch ? LosslessBestPath::COMB2_X
+                                     : LosslessBestPath::COMB2_G;
+        pred_mode = kBestPreds[best_gpi];
+        nonpalette_payload = comb2.bytes;
+    }
+    if (rle_data.size() + 1 < best_total) {
+        best_path = LosslessBestPath::RLE;
+        pred_mode = kBestPreds[best_pi];
+        nonpalette_payload = rle_data;
+    }
+    const bool use_best = best_path != LosslessBestPath::PLAIN;
+    if (use_best) {
+        std::vector<uint8_t> with_path;
+        with_path.reserve(nonpalette_payload.size() + 1);
+        with_path.push_back(static_cast<uint8_t>(best_path));
+        with_path.insert(with_path.end(), nonpalette_payload.begin(),
+                         nonpalette_payload.end());
+        nonpalette_payload = std::move(with_path);
     }
 
     // Path selection: the palette is not always smaller. A smooth
@@ -346,7 +828,8 @@ Result<std::vector<uint8_t>> lossless_encode(
     // only; the palette path carries no frequency tables.
     const uint8_t flags = static_cast<uint8_t>(
         (use_palette ? kLosslessTransformFlagPalette : 0) |
-        (use_palette ? 0 : kLosslessTransformFlagAdaptiveTables));
+        (use_palette ? 0 : kLosslessTransformFlagAdaptiveTables) |
+        (use_palette ? 0 : (use_best ? kLosslessTransformFlagBest : 0)));
     header.write_u8(flags);
     header.write_u8(static_cast<uint8_t>(pred_mode));
 
@@ -380,16 +863,23 @@ Result<std::vector<uint8_t>> lossless_decode(
     const bool use_palette = (flags & kLosslessTransformFlagPalette) != 0;
     const bool adaptive_tables =
         (flags & kLosslessTransformFlagAdaptiveTables) != 0;
-    // Reserved bits must be zero; the adaptive-tables bit is meaningless
-    // (and invalid) on the palette path, which carries no tables.
+    const bool use_best = (flags & kLosslessTransformFlagBest) != 0;
+    // Reserved bits must be zero; the adaptive-tables and BEST bits are
+    // meaningless (and invalid) on the palette path, which carries no
+    // tables.
     if ((flags & ~(kLosslessTransformFlagPalette |
-                   kLosslessTransformFlagAdaptiveTables)) != 0) {
+                   kLosslessTransformFlagAdaptiveTables |
+                   kLosslessTransformFlagBest)) != 0) {
         return std::unexpected(Error{ErrorCode::LosslessError,
             "lossless transform flags have reserved bits set"});
     }
     if (use_palette && adaptive_tables) {
         return std::unexpected(Error{ErrorCode::LosslessError,
             "lossless adaptive-tables flag set on palette path"});
+    }
+    if (use_palette && use_best) {
+        return std::unexpected(Error{ErrorCode::LosslessError,
+            "lossless BEST flag set on palette path"});
     }
 
     auto pred_mode_r = reader.read_u8();
@@ -478,6 +968,19 @@ Result<std::vector<uint8_t>> lossless_decode(
         output.assign(pixel_count * 4, 0);
         undo_palette(indices.data(), width, height, palette, output.data());
     } else {
+        if (use_best) {
+            auto path_r = reader.read_u8();
+            if (!path_r) return std::unexpected(path_r.error());
+            const uint8_t path = *path_r;
+            if (path > static_cast<uint8_t>(LosslessBestPath::RLE)) {
+                return std::unexpected(Error{ErrorCode::LosslessError,
+                    "lossless BEST path out of range"});
+            }
+            auto best_r = decode_best_payload(reader, width, height, pred_mode,
+                                              static_cast<LosslessBestPath>(path));
+            if (!best_r) return std::unexpected(best_r.error());
+            return std::move(*best_r);
+        }
 
         // Read all four channel headers (table + rANS stream) before
         // allocating the frame-sized transformed buffer (#hole8): the
