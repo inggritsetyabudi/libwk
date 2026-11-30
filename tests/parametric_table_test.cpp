@@ -249,6 +249,8 @@ TEST(ParametricTableTest, ReadParamEntryRejectsOutOfRangeParams) {
 
     // z_q above the 4096 ceiling.
     {
+        // Keep the bytes alive: ByteReader only borrows the span, so
+        // binding the temporary directly to the reader would dangle.
         const auto bytes = make_bytes(4097, 0, 128, 0);
         ByteReader reader(bytes);
         EXPECT_FALSE(read_parametric_m3_params(reader, /*limit=*/16, "unit").has_value());

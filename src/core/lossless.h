@@ -46,9 +46,21 @@ enum class LosslessPred : uint8_t {
 // lossless payload (after the 9-byte tile header). Bit 0 selects the
 // palette path; bit 1 selects adaptive frequency tables (see
 // coeff_table_stream.h) instead of raw 256 x uint16 tables on the
-// non-palette path. Bits 2-7 are reserved and must be zero.
+// non-palette path; bit 2 selects the BEST payload (SPEC v0.2.12
+// Section 3.3 items 4-5). Bits 3-7 are reserved and must be zero.
 inline constexpr uint8_t kLosslessTransformFlagPalette = 0x01;
 inline constexpr uint8_t kLosslessTransformFlagAdaptiveTables = 0x02;
+inline constexpr uint8_t kLosslessTransformFlagBest = 0x04;
+
+// BEST residual coder path (SPEC v0.2.12, Section 3.3 item 4): the
+// per-tile winning-only choice among the four residual coders.
+enum class LosslessBestPath : uint8_t {
+    PLAIN = 0,
+    GC1 = 1,
+    COMB2_G = 2,
+    COMB2_X = 3,
+    RLE = 4,
+};
 
 
 

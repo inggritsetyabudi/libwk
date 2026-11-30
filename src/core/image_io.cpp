@@ -15,7 +15,9 @@
 
 #include "image_io.h"
 #include "avif_decode.h"
+#ifndef __EMSCRIPTEN__
 #include "jxl_decode.h"
+#endif
 #include "webp_decode.h"
 #include "stb/stb_image.h"
 #include "stb/stb_image_write.h"
@@ -307,6 +309,7 @@ Result<Image> load_avif(std::string_view path) {
 // JXL" and the normal extension dispatch below reports the real
 // error.
 bool file_has_jxl_magic(std::string_view path) {
+#ifndef __EMSCRIPTEN__
     std::ifstream file(std::string(path), std::ios::binary);
     if (!file) {
         return false;
@@ -317,14 +320,26 @@ bool file_has_jxl_magic(std::string_view path) {
         return false;
     }
     return jxl::has_jxl_magic(magic);
+#else
+    // JXL is native-only: the web build excludes libjxl, so no file
+    // can be JXL here and the dispatch below reports the real error.
+    (void)path;
+    return false;
+#endif
 }
 
 Result<Image> load_jxl(std::string_view path) {
+#ifndef __EMSCRIPTEN__
     auto file_bytes = read_file_bytes(path);
     if (!file_bytes) {
         return std::unexpected(file_bytes.error());
     }
     return jxl::decode(*file_bytes);
+#else
+    (void)path;
+    return std::unexpected(
+        Error{ErrorCode::UnsupportedFeature, "JXL is native-only"});
+#endif
 }
 
 // Counts the image descriptors in a GIF byte stream without decoding

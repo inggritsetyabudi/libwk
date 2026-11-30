@@ -873,12 +873,38 @@ TEST(RoundtripTest, BadEntropyStreamRejected) {
     ASSERT_EQ(file->tile_chunks.size(), 1u);
 
     auto& payload = file->tile_chunks[0].payload;
-    const size_t stream_offset = 9u + 2u + 512u + 4u;
-    ASSERT_GT(payload.size(), stream_offset + 3u);
-    payload[stream_offset + 0] = 0;
-    payload[stream_offset + 1] = 0;
-    payload[stream_offset + 2] = 0;
-    payload[stream_offset + 3] = 0;
+    // Walk to the first rANS stream with the real table reader, so the
+    // corruption lands on stream data whatever the encoder wrote
+    // (PLAIN, GC1, COMB2 or RLE — SPEC v0.2.12): the first four bytes
+    // of a stream are the rANS initial state, and zeroing them makes
+    // the state invalid, so the decoder must reject with RansError.
+    // The tile payload is [9-byte tile header][flags][pred][path?]
+    // then, for GC1-family paths, channel 0's class bitmap, then the
+    // first adaptive table + u32 length + stream. (The old hardcoded
+    // offset 9+2+512+4 assumed the legacy layout with a 512-byte
+    // channel-0 table; BEST shrank this payload from 745 B to 518 B,
+    // so that offset no longer points at stream data.)
+    ASSERT_GE(payload.size(), 12u);
+    const uint8_t flags = payload[9];
+    ASSERT_EQ(flags & 0x01, 0u);  // not palette: payload ends with streams
+    const bool is_best = (flags & 0x04) != 0;
+    size_t pos = 9u + 2u + (is_best ? 1u : 0u);
+    if (is_best) {
+        const uint8_t path = payload[11];
+        ASSERT_LE(path, 4u);
+        if (path == 1 || path == 2 || path == 3) pos += 1;  // ch0 bitmap
+    }
+    ByteReader reader(std::span<const uint8_t>(payload).subspan(pos));
+    auto table = read_coefficient_table(reader, 256, "lossless", 255, true);
+    ASSERT_TRUE(table.has_value()) << table.error().message;
+    auto len = reader.read_u32();
+    ASSERT_TRUE(len.has_value()) << len.error().message;
+    const size_t stream_start = pos + reader.position();
+    ASSERT_GT(payload.size(), stream_start + 3u);
+    payload[stream_start + 0] = 0;
+    payload[stream_start + 1] = 0;
+    payload[stream_start + 2] = 0;
+    payload[stream_start + 3] = 0;
 
     auto broken_file = write_container(*file);
     ASSERT_TRUE(broken_file.has_value()) << broken_file.error().message;
@@ -2482,7 +2508,7 @@ TEST(RoundtripTest, LosslessPredictorPathBeatsPaletteOnSmoothGradient) {
 // 19 B of 4,489,297). The palette path stays whole-image: the encoder
 // compares the whole-image palette against the per-tile predictor total
 // and keeps the smaller, so a palette image can never regress.
-TEST(RoundtripTest, LosslessPerTileRoundtripSmallerOnPhoto) {
+TEST(RoundtripTest, LosslessWholeImageBeatsPerTileOnPhoto) {
     const std::filesystem::path photo = find_photo_named("meadow-6d3b.jpg");
     ASSERT_TRUE(std::filesystem::exists(photo)) << "meadow-6d3b.jpg not found";
     auto source = wk::io::load_image_file(photo.string());
@@ -2509,8 +2535,12 @@ TEST(RoundtripTest, LosslessPerTileRoundtripSmallerOnPhoto) {
                            decoded->pixels().begin()))
         << "per-tile lossless must decode pixel-identical";
 
-    // The per-tile payloads (tile header stripped) must beat the
-    // whole-image payload: local rANS tables adapt per tile.
+    // The per-tile payloads (tile header stripped) used to beat the
+    // whole-image payload: local rANS tables adapted per tile. BEST
+    // (SPEC v0.2.12) subsumes that gain — GC1's gradient classes
+    // already adapt within a tile, so one whole-image tile now wins
+    // and splitting into 8 tiles only adds per-tile table overhead
+    // (meadow: whole 555,941 B vs per-tile 572,272 B).
     size_t per_tile_payload = 0;
     for (const auto& chunk : parsed->tile_chunks) {
         ASSERT_GE(chunk.payload.size(), 9u);
@@ -2525,8 +2555,8 @@ TEST(RoundtripTest, LosslessPerTileRoundtripSmallerOnPhoto) {
     }
     auto whole = lossless_encode(rgba.data(), 935, 360, 8);
     ASSERT_TRUE(whole.has_value()) << whole.error().message;
-    EXPECT_LT(per_tile_payload, whole->size())
-        << "per-tile lossless must be smaller than whole-image lossless";
+    EXPECT_LT(whole->size(), per_tile_payload)
+        << "whole-image lossless must be smaller than per-tile lossless";
 }
 
 TEST(RoundtripTest, LosslessPerTileSmallImageSingleTile) {

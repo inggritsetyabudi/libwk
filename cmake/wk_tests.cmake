@@ -24,6 +24,7 @@ if(WK_BUILD_TESTS)
     endfunction()
 
     wk_add_test(rans_test tests/rans_test.cpp)
+    wk_add_test(lossless_best_test tests/lossless_best_test.cpp)
     wk_add_test(roundtrip_test tests/roundtrip_test.cpp)
     wk_add_test(wkmeta_test tests/wkmeta_test.cpp)
     wk_add_test(geo_roundtrip_test tests/geo_roundtrip_test.cpp)

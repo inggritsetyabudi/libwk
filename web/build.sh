@@ -93,8 +93,10 @@ done
 
 # em++ (not emcc): the engine is C++ and the link needs the C++
 # standard library (operator new/delete, std::string).
-# jxl_decode.cpp is native-only (see src/core/jxl_decode.h) and is
-# excluded here; web/jxl_stub.cpp provides its two symbols instead.
+# JXL is native-only: jxl_decode.cpp is excluded here (libjxl is not
+# compiled for web); web/jxl_stub.cpp provides its two symbols instead,
+# and image_io.cpp stubs the JXL path under __EMSCRIPTEN__, so a JXL
+# input fails with UnsupportedFeature instead of breaking the build.
 CORE_SOURCES="$(wk_sources core | grep -v 'src/core/jxl_decode.cpp' | sed 's|^|../|')"
 STB_SOURCES="$(wk_sources stb | sed 's|^|../|')"
 em++ \
