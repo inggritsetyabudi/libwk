@@ -170,13 +170,16 @@ TEST(CclmTest, RoundtripCorrelatedImageUsesV10AndDecodes) {
                          (static_cast<uint32_t>(payload[274]) << 8) |
                          (static_cast<uint32_t>(payload[275]) << 16) |
                          (static_cast<uint32_t>(payload[276]) << 24);
-    // V12 is V10 with the merged coefficient streams: either tag
-    // means the tile is in the CCLM layout family. The tag alone
-    // does not prove CCLM (V12 can also occur without it), so the
-    // chroma mode stream is checked for a mode-14 block below.
-    EXPECT_TRUE(tag == kLossyTileLayoutTagV10 || tag == kLossyTileLayoutTagV12)
-        << "correlated chroma must select CCLM (V10 or V12)";
-    if (tag == kLossyTileLayoutTagV10 || tag == kLossyTileLayoutTagV12) {
+    // V12 is V10 with the merged coefficient streams, V13 is V12
+    // with tilted tables: any of these tags means the tile is in the
+    // CCLM layout family. The tag alone does not prove CCLM (V12/V13
+    // can also occur without it), so the chroma mode stream is
+    // checked for a mode-14 block below.
+    EXPECT_TRUE(tag == kLossyTileLayoutTagV10 || tag == kLossyTileLayoutTagV12 ||
+                tag == kLossyTileLayoutTagV13)
+        << "correlated chroma must select CCLM (V10, V12 or V13)";
+    if (tag == kLossyTileLayoutTagV10 || tag == kLossyTileLayoutTagV12 ||
+        tag == kLossyTileLayoutTagV13) {
         // Walk to the mode streams: header + quant + dims + tag +
         // flags, then the two scale streams and the superblock map.
         size_t offset = 9 + 256 + 8 + 4 + 1;

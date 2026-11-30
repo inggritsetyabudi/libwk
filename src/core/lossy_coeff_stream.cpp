@@ -20,6 +20,7 @@
 #include "coeff_table_stream.h"
 #include "parametric_table.h"
 #include "rans.h"
+#include "tilt.h"
 #include <algorithm>
 #include <optional>
 
@@ -388,19 +389,37 @@ struct CoeffContextAnalysis {
     return {};
 }
 
+// #tilt: build the tilted-table cache for a merged payload, or
+// nullopt when the config does not tilt. The cache borrows `tables`,
+// so the caller must keep the tables alive while it is used.
+[[nodiscard]] std::optional<TiltTableCache> tilt_cache_for(
+    const LossyCoeffStreamConfig& config, std::span<const LossyCoeffTable> tables,
+    const SymbolCoding& coding) {
+    if (!config.use_tilted_tables) {
+        return std::nullopt;
+    }
+    return TiltTableCache(tables, config.tilt_plane_group, coding.num_symbols,
+                          coding.split_magnitude_signs);
+}
+
 // #rans: encode one coefficient position's magnitude symbols into a
 // shared RansEncoder (V12 merged stream). The order is the same as
 // encode_coeff_context_stream's: blocks in reverse order, skipping
 // blocks whose span ends at or before this position and (with a
 // significance map) zero values. The decoder derives the segment
 // length from spans + presence, so no count is signalled.
+// #tilt: when tilt is non-null (V13), each symbol is encoded with the
+// tilted table for its block's prefix-energy bucket (the block's own
+// coefficients at positions below this one, known at encode time);
+// position 0 uses the base table.
 void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
                                  std::span<const DctBlockI16> blocks,
                                  std::span<const uint8_t> spans,
                                  int coeff_index,
                                  const LossyCoeffTable& table,
                                  const SymbolCoding& coding,
-                                 bool use_significance_map) {
+                                 bool use_significance_map,
+                                 const TiltTableCache* tilt = nullptr) {
     for (size_t reverse_index = blocks.size(); reverse_index > 0; --reverse_index) {
         const size_t block_index = reverse_index - 1;
         if (spans[block_index] <= coeff_index) {
@@ -410,7 +429,13 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
         if (use_significance_map && value == 0) {
             continue;
         }
-        encoder.encode(table, coding.encode(value));
+        const LossyCoeffTable& table_for_symbol =
+            tilt == nullptr
+                ? table
+                : tilt->table_for(
+                      coeff_index,
+                      tilt_energy_bucket(tilt_prefix_energy(blocks[block_index], coeff_index)));
+        encoder.encode(table_for_symbol, coding.encode(value));
     }
 }
 
@@ -429,7 +454,8 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
     std::span<const uint8_t> spans,
     std::span<const LossyCoeffTable> tables,
     std::span<const EncodedCoeffContextStream> streams,
-    const SymbolCoding& coding) {
+    const SymbolCoding& coding,
+    const TiltTableCache* tilt = nullptr) {
     for (size_t pos = 0; pos < streams.size(); ++pos) {
         if (streams[pos].use_significance_map && streams[pos].active_blocks > 0) {
             writer.write_bytes(streams[pos].presence_bytes);
@@ -440,7 +466,7 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
     for (size_t reverse_pos = streams.size(); reverse_pos > 0; --reverse_pos) {
         const size_t pos = reverse_pos - 1;
         encode_merged_coeff_segment(encoder, blocks, spans, static_cast<int>(pos),
-                                    tables[pos], coding, streams[pos].use_significance_map);
+                                    tables[pos], coding, streams[pos].use_significance_map, tilt);
     }
     const std::vector<uint8_t> merged = encoder.finish();
     writer.write_u32(static_cast<uint32_t>(merged.size()));
@@ -464,7 +490,8 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
     std::span<const LossyCoeffTable> tables,
     std::span<const EncodedCoeffContextStream> cb_streams,
     std::span<const EncodedCoeffContextStream> cr_streams,
-    const SymbolCoding& coding) {
+    const SymbolCoding& coding,
+    const TiltTableCache* tilt = nullptr) {
     for (size_t pos = 0; pos < tables.size(); ++pos) {
         if (cb_streams[pos].use_significance_map && cb_streams[pos].active_blocks > 0) {
             writer.write_bytes(cb_streams[pos].presence_bytes);
@@ -478,9 +505,11 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
     for (size_t reverse_pos = tables.size(); reverse_pos > 0; --reverse_pos) {
         const size_t pos = reverse_pos - 1;
         encode_merged_coeff_segment(encoder, cb_blocks, spans, static_cast<int>(pos),
-                                    tables[pos], coding, cb_streams[pos].use_significance_map);
+                                    tables[pos], coding, cb_streams[pos].use_significance_map,
+                                    tilt);
         encode_merged_coeff_segment(encoder, cr_blocks, spans, static_cast<int>(pos),
-                                    tables[pos], coding, cr_streams[pos].use_significance_map);
+                                    tables[pos], coding, cr_streams[pos].use_significance_map,
+                                    tilt);
     }
     const std::vector<uint8_t> merged = encoder.finish();
     writer.write_u32(static_cast<uint32_t>(merged.size()));
@@ -702,6 +731,10 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
 // spans determine how many symbols this segment holds; the caller
 // reads all presence bytes before the merged stream. Returns the
 // nonzero count, which sizes the packed sign read that follows.
+// #tilt: when tilt is non-null (V13), each symbol is decoded with
+// the tilted table for its block's prefix-energy bucket (positions
+// below this one were decoded in earlier segments, so the bucket
+// matches the encoder's); position 0 uses the base table.
 [[nodiscard]] Result<size_t> decode_merged_coeff_segment(
     RansDecoder<RANS_PRECISION_BITS>& decoder,
     std::span<const uint8_t> spans,
@@ -709,7 +742,8 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
     const LossyCoeffTable& table,
     const SymbolCoding& coding,
     std::span<const uint8_t> presence,
-    std::span<DctBlockI16> blocks) {
+    std::span<DctBlockI16> blocks,
+    const TiltTableCache* tilt = nullptr) {
     size_t nonzero_count = 0;
     size_t presence_index = 0;
     for (size_t block_index = 0; block_index < blocks.size(); ++block_index) {
@@ -720,7 +754,13 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
             blocks[block_index][coeff_index] = 0;
             continue;
         }
-        const int symbol = decoder.decode(table);
+        const LossyCoeffTable& table_for_symbol =
+            tilt == nullptr
+                ? table
+                : tilt->table_for(
+                      coeff_index,
+                      tilt_energy_bucket(tilt_prefix_energy(blocks[block_index], coeff_index)));
+        const int symbol = decoder.decode(table_for_symbol);
         if (!decoder.ok()) {
             return std::unexpected(Error{ErrorCode::RansError, "corrupt merged rANS stream"});
         }
@@ -799,7 +839,8 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
     const SymbolCoding& coding,
     std::span<const uint8_t> significance_flags,
     std::span<const uint8_t> sign_modes,
-    std::span<DctBlockI16> blocks) {
+    std::span<DctBlockI16> blocks,
+    const TiltTableCache* tilt = nullptr) {
     const int coeff_limit = static_cast<int>(tables.size());
     std::vector<std::vector<uint8_t>> presences(static_cast<size_t>(coeff_limit));
     for (int pos = 0; pos < coeff_limit; ++pos) {
@@ -828,7 +869,7 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
     for (int pos = 0; pos < coeff_limit; ++pos) {
         auto nonzero = decode_merged_coeff_segment(
             decoder, spans, pos, tables[static_cast<size_t>(pos)], coding,
-            presences[static_cast<size_t>(pos)], blocks);
+            presences[static_cast<size_t>(pos)], blocks, tilt);
         if (!nonzero) {
             return std::unexpected(nonzero.error());
         }
@@ -858,7 +899,8 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
     std::span<const uint8_t> cb_sign_modes,
     std::span<const uint8_t> cr_sign_modes,
     std::span<DctBlockI16> cb_blocks,
-    std::span<DctBlockI16> cr_blocks) {
+    std::span<DctBlockI16> cr_blocks,
+    const TiltTableCache* tilt = nullptr) {
     const int coeff_limit = static_cast<int>(tables.size());
     std::vector<std::vector<uint8_t>> cb_presences(static_cast<size_t>(coeff_limit));
     std::vector<std::vector<uint8_t>> cr_presences(static_cast<size_t>(coeff_limit));
@@ -897,13 +939,13 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
         // still apply Cb then Cr in layout order below.
         auto cr_nonzero = decode_merged_coeff_segment(
             decoder, spans, pos, tables[static_cast<size_t>(pos)], coding,
-            cr_presences[static_cast<size_t>(pos)], cr_blocks);
+            cr_presences[static_cast<size_t>(pos)], cr_blocks, tilt);
         if (!cr_nonzero) {
             return std::unexpected(cr_nonzero.error());
         }
         auto cb_nonzero = decode_merged_coeff_segment(
             decoder, spans, pos, tables[static_cast<size_t>(pos)], coding,
-            cb_presences[static_cast<size_t>(pos)], cb_blocks);
+            cb_presences[static_cast<size_t>(pos)], cb_blocks, tilt);
         if (!cb_nonzero) {
             return std::unexpected(cb_nonzero.error());
         }
@@ -1757,12 +1799,33 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
 
 }
 
+// #tilt: tilted tables are only defined inside a merged stream
+// (per-symbol table selection); the plane group selects the
+// multiplier row (0 = luma, 1 = chroma).
+[[nodiscard]] Result<void> validate_tilt_config(const LossyCoeffStreamConfig& config) {
+    if (!config.use_tilted_tables) {
+        return {};
+    }
+    if (!config.use_merged_rans_streams) {
+        return std::unexpected(Error{ErrorCode::InvalidParameter,
+                                     "tilted coefficient tables require merged rANS streams"});
+    }
+    if (config.tilt_plane_group < 0 || config.tilt_plane_group > 1) {
+        return std::unexpected(Error{ErrorCode::InvalidParameter,
+                                     "tilt plane group must be 0 (luma) or 1 (chroma)"});
+    }
+    return {};
+}
+
 Result<std::vector<uint8_t>> encode_lossy_plane_payload(
     std::span<const DctBlockI16> blocks,
     std::span<const uint8_t> spans,
     uint8_t max_coeff_span,
     const LossyCoeffStreamConfig& config,
     LossyCoeffPayloadStats* stats) {
+    if (auto valid = validate_tilt_config(config); !valid) {
+        return std::unexpected(valid.error());
+    }
     if (config.use_table_bank && !config.adaptive_coefficient_tables) {
         return std::unexpected(Error{ErrorCode::InvalidParameter,
                                      "coefficient table bank requires adaptive coefficient tables"});
@@ -1946,8 +2009,12 @@ Result<std::vector<uint8_t>> encode_lossy_plane_payload(
             }
         }
         const size_t before = writer.size();
-        auto merged_result = write_merged_plane_payload_streams(writer, blocks, spans, tables,
-                                                                streams, coding);
+        // #tilt: V13 — build the tilted-table cache over the payload's
+        // base tables (bank or sequential); the cache borrows `tables`.
+        auto tilt_cache = tilt_cache_for(config, tables, coding);
+        auto merged_result = write_merged_plane_payload_streams(
+            writer, blocks, spans, tables, streams, coding,
+            tilt_cache ? &*tilt_cache : nullptr);
         if (!merged_result) {
             return std::unexpected(merged_result.error());
         }
@@ -1999,6 +2066,9 @@ Result<std::vector<uint8_t>> encode_lossy_chroma_payload(
     uint8_t max_coeff_span,
     const LossyCoeffStreamConfig& config,
     LossyCoeffPayloadStats* stats) {
+    if (auto valid = validate_tilt_config(config); !valid) {
+        return std::unexpected(valid.error());
+    }
     if (config.use_table_bank && !config.adaptive_coefficient_tables) {
         return std::unexpected(Error{ErrorCode::InvalidParameter,
                                      "coefficient table bank requires adaptive coefficient tables"});
@@ -2219,8 +2289,12 @@ Result<std::vector<uint8_t>> encode_lossy_chroma_payload(
             }
         }
         const size_t before = writer.size();
+        // #tilt: V13 — build the tilted-table cache over the payload's
+        // base tables (bank or sequential); the cache borrows `tables`.
+        auto tilt_cache = tilt_cache_for(config, tables, coding);
         auto merged_result = write_merged_chroma_payload_streams(
-            writer, cb_blocks, cr_blocks, spans, tables, cb_streams, cr_streams, coding);
+            writer, cb_blocks, cr_blocks, spans, tables, cb_streams, cr_streams, coding,
+            tilt_cache ? &*tilt_cache : nullptr);
         if (!merged_result) {
             return std::unexpected(merged_result.error());
         }
@@ -2279,6 +2353,9 @@ Result<std::vector<DctBlockI16>> decode_lossy_plane_payload(
     std::span<const uint8_t> spans,
     uint8_t max_coeff_span,
     const LossyCoeffStreamConfig& config) {
+    if (auto valid = validate_tilt_config(config); !valid) {
+        return std::unexpected(valid.error());
+    }
     if (config.use_table_bank && !config.adaptive_coefficient_tables) {
         return std::unexpected(Error{ErrorCode::DecodeFailed,
                                      "coefficient table bank requires adaptive coefficient tables"});
@@ -2329,8 +2406,10 @@ Result<std::vector<DctBlockI16>> decode_lossy_plane_payload(
                 previous_table = *table;
             }
         }
-        auto merged = read_merged_plane_payload_streams(reader, spans, tables, coding,
-                                                        significance_flags, sign_modes, blocks);
+        auto tilt_cache = tilt_cache_for(config, tables, coding);
+        auto merged = read_merged_plane_payload_streams(
+            reader, spans, tables, coding, significance_flags, sign_modes, blocks,
+            tilt_cache ? &*tilt_cache : nullptr);
         if (!merged) {
             return std::unexpected(merged.error());
         }
@@ -2382,6 +2461,9 @@ Result<DecodedLossyChromaPayload> decode_lossy_chroma_payload(
     std::span<const uint8_t> spans,
     uint8_t max_coeff_span,
     const LossyCoeffStreamConfig& config) {
+    if (auto valid = validate_tilt_config(config); !valid) {
+        return std::unexpected(valid.error());
+    }
     if (config.use_table_bank && !config.adaptive_coefficient_tables) {
         return std::unexpected(Error{ErrorCode::DecodeFailed,
                                      "coefficient table bank requires adaptive coefficient tables"});
@@ -2442,9 +2524,10 @@ Result<DecodedLossyChromaPayload> decode_lossy_chroma_payload(
                 previous_table = *table;
             }
         }
+        auto tilt_cache = tilt_cache_for(config, tables, coding);
         auto merged = read_merged_chroma_payload_streams(
             reader, spans, tables, coding, significance_flags, cb_sign_modes, cr_sign_modes,
-            payload.cb_blocks, payload.cr_blocks);
+            payload.cb_blocks, payload.cr_blocks, tilt_cache ? &*tilt_cache : nullptr);
         if (!merged) {
             return std::unexpected(merged.error());
         }

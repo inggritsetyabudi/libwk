@@ -76,12 +76,16 @@ Result<TileDecodeResult> decode_lossy_tile(std::span<const uint8_t> tile_data,
     // V9 is V8 plus the superblock quant map after the scale streams.
     // V12 is V11 plus one merged rANS stream per coefficient payload
     // (SPEC 3.2/6), so it takes every V11 branch below.
+    // V13 is V12 plus prefix-energy tilted magnitude tables (SPEC
+    // v0.2.13), so it takes every V12 branch below; only the
+    // coefficient config distinguishes it.
     const bool is_v7 = *layout_tag == kLossyTileLayoutTagV7;
     const bool is_v8 = *layout_tag == kLossyTileLayoutTagV8;
     const bool is_v9 = *layout_tag == kLossyTileLayoutTagV9;
     const bool is_v10 = *layout_tag == kLossyTileLayoutTagV10;
     const bool is_v11 = *layout_tag == kLossyTileLayoutTagV11;
-    const bool is_v12 = *layout_tag == kLossyTileLayoutTagV12;
+    const bool is_v13 = *layout_tag == kLossyTileLayoutTagV13;
+    const bool is_v12 = *layout_tag == kLossyTileLayoutTagV12 || is_v13;
     const bool is_v6_family = *layout_tag == kLossyTileLayoutTagV6 || is_v7 || is_v8 || is_v9 || is_v10 || is_v11 || is_v12;
     const bool has_scale_streams = is_v7 || is_v8 || is_v9 || is_v10 || is_v11 || is_v12;
     const bool packed_mode_streams = *layout_tag == kLossyTileLayoutTagV2 ||
@@ -385,8 +389,14 @@ Result<TileDecodeResult> decode_lossy_tile(std::span<const uint8_t> tile_data,
         .use_significance_maps = coefficient_significance_maps,
         .use_adaptive_sign_streams = adaptive_coefficient_signs,
         .use_merged_rans_streams = is_v12,
+        // #tilt: V13 tilts luma with plane group 0; chroma uses a
+        // copy with plane group 1 below, alpha uses tilt off.
+        .use_tilted_tables = is_v13,
+        .tilt_plane_group = 0,
         .bit_depth = bit_depth,
     };
+    LossyCoeffStreamConfig chroma_coeff_config = coeff_config;
+    chroma_coeff_config.tilt_plane_group = 1;
 
     auto y_coeffs = decode_lossy_plane_payload(reader, y_spans, y_max_coeff_span, coeff_config);
     if (!y_coeffs) return std::unexpected(y_coeffs.error());
@@ -394,16 +404,16 @@ Result<TileDecodeResult> decode_lossy_tile(std::span<const uint8_t> tile_data,
     std::vector<DctBlockI16> cb_coeffs;
     std::vector<DctBlockI16> cr_coeffs;
     if (shared_chroma_coeff_tables) {
-        auto chroma_coeffs = decode_lossy_chroma_payload(reader, chroma_spans, chroma_max_coeff_span, coeff_config);
+        auto chroma_coeffs = decode_lossy_chroma_payload(reader, chroma_spans, chroma_max_coeff_span, chroma_coeff_config);
         if (!chroma_coeffs) {
             return std::unexpected(chroma_coeffs.error());
         }
         cb_coeffs = std::move(chroma_coeffs->cb_blocks);
         cr_coeffs = std::move(chroma_coeffs->cr_blocks);
     } else {
-        auto cb_plane = decode_lossy_plane_payload(reader, chroma_spans, chroma_max_coeff_span, coeff_config);
+        auto cb_plane = decode_lossy_plane_payload(reader, chroma_spans, chroma_max_coeff_span, chroma_coeff_config);
         if (!cb_plane) return std::unexpected(cb_plane.error());
-        auto cr_plane = decode_lossy_plane_payload(reader, chroma_spans, chroma_max_coeff_span, coeff_config);
+        auto cr_plane = decode_lossy_plane_payload(reader, chroma_spans, chroma_max_coeff_span, chroma_coeff_config);
         if (!cr_plane) return std::unexpected(cr_plane.error());
         cb_coeffs = std::move(*cb_plane);
         cr_coeffs = std::move(*cr_plane);
@@ -634,7 +644,10 @@ Result<TileDecodeResult> decode_lossy_tile(std::span<const uint8_t> tile_data,
             }
         }
 
-        auto a_coeffs = decode_lossy_plane_payload(reader, alpha_spans, alpha_max_coeff_span, coeff_config);
+        // #tilt: alpha is never tilted (V13 tilts luma + chroma only).
+        LossyCoeffStreamConfig alpha_coeff_config = coeff_config;
+        alpha_coeff_config.use_tilted_tables = false;
+        auto a_coeffs = decode_lossy_plane_payload(reader, alpha_spans, alpha_max_coeff_span, alpha_coeff_config);
         if (!a_coeffs) return std::unexpected(a_coeffs.error());
 
         result.alpha_plane.resize(static_cast<size_t>(geometry->tw) * geometry->th, max_val);

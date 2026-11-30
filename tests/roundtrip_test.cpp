@@ -190,12 +190,13 @@ Result<LossyTileSyntaxInfo> parse_lossy_tile_syntax(std::span<const uint8_t> pay
     if (info.layout_tag == kLossyTileLayoutTagV6 || info.layout_tag == kLossyTileLayoutTagV7 ||
         info.layout_tag == kLossyTileLayoutTagV8 || info.layout_tag == kLossyTileLayoutTagV9 ||
         info.layout_tag == kLossyTileLayoutTagV10 || info.layout_tag == kLossyTileLayoutTagV11 ||
-        info.layout_tag == kLossyTileLayoutTagV12) {
+        info.layout_tag == kLossyTileLayoutTagV12 || info.layout_tag == kLossyTileLayoutTagV13) {
         if (payload.size() <= info.stream_offset) {
             return std::unexpected(Error{ErrorCode::TruncatedInput, "lossy payload is missing syntax flags"});
         }
         info.syntax_flags = payload[info.stream_offset++];
-        info.merged_rans_streams = info.layout_tag == kLossyTileLayoutTagV12;
+        info.merged_rans_streams = info.layout_tag == kLossyTileLayoutTagV12 ||
+                                   info.layout_tag == kLossyTileLayoutTagV13;
         info.adaptive_spans =
             (info.syntax_flags & kLossyTileSyntaxFlagAdaptiveSpanStreams) != 0;
         info.plane_extents =
@@ -214,8 +215,9 @@ Result<LossyTileSyntaxInfo> parse_lossy_tile_syntax(std::span<const uint8_t> pay
             (info.syntax_flags & kLossyTileSyntaxFlagAdaptiveCoefficientSigns) != 0;
         if (info.layout_tag == kLossyTileLayoutTagV7 || info.layout_tag == kLossyTileLayoutTagV8 ||
             info.layout_tag == kLossyTileLayoutTagV9 || info.layout_tag == kLossyTileLayoutTagV10 ||
-            info.layout_tag == kLossyTileLayoutTagV11 || info.layout_tag == kLossyTileLayoutTagV12) {
-            // V7/V8/V9/V10/V11/V12 carry two sparse quant-scale streams (luma,
+            info.layout_tag == kLossyTileLayoutTagV11 || info.layout_tag == kLossyTileLayoutTagV12 ||
+            info.layout_tag == kLossyTileLayoutTagV13) {
+            // V7/V8/V9/V10/V11/V12/V13 carry two sparse quant-scale streams (luma,
             // then chroma) after the flags byte: count u16, then count
             // entries of (block_index u16, scale_index u8). Skip both
             // so stream_offset lands on the mode streams.
@@ -230,12 +232,13 @@ Result<LossyTileSyntaxInfo> parse_lossy_tile_syntax(std::span<const uint8_t> pay
                 }
             }
             if (info.layout_tag == kLossyTileLayoutTagV9 || info.layout_tag == kLossyTileLayoutTagV10 ||
-                info.layout_tag == kLossyTileLayoutTagV11 || info.layout_tag == kLossyTileLayoutTagV12) {
-                // V9/V10/V11/V12 carry the superblock quant map after the
+                info.layout_tag == kLossyTileLayoutTagV11 || info.layout_tag == kLossyTileLayoutTagV12 ||
+                info.layout_tag == kLossyTileLayoutTagV13) {
+                // V9/V10/V11/V12/V13 carry the superblock quant map after the
                 // scale streams: count u16, then count entries of
                 // (superblock_index u16, scale_index u8). Skip it so
                 // stream_offset lands on the mode streams. The map may
-                // be empty (count 0) in V10/V11/V12.
+                // be empty (count 0) in V10/V11/V12/V13.
                 if (payload.size() - info.stream_offset < sizeof(uint16_t)) {
                     return std::unexpected(Error{ErrorCode::TruncatedInput, "lossy payload is missing a V9/V10 superblock map"});
                 }
@@ -733,14 +736,15 @@ TEST(RoundtripTest, SeedBoostFixesRampAtQ50) {
                          (static_cast<uint32_t>(payload[274]) << 8) |
                          (static_cast<uint32_t>(payload[275]) << 16) |
                          (static_cast<uint32_t>(payload[276]) << 24);
-    // Seed boost is a scale-stream feature: V7, V8, V9, V10, V11 or
-    // V12 (V8 is V7 plus rANS modes/spans; V12 adds the merged
-    // coefficient streams). Any of these tags proves the scale
-    // streams are there.
+    // Seed boost is a scale-stream feature: V7, V8, V9, V10, V11, V12
+    // or V13 (V8 is V7 plus rANS modes/spans; V12 adds the merged
+    // coefficient streams; V13 adds the tilted tables). Any of these
+    // tags proves the scale streams are there.
     EXPECT_TRUE(tag == kLossyTileLayoutTagV7 || tag == kLossyTileLayoutTagV8 ||
                 tag == kLossyTileLayoutTagV9 || tag == kLossyTileLayoutTagV10 ||
-                tag == kLossyTileLayoutTagV11 || tag == kLossyTileLayoutTagV12)
-        << "seed boost must emit V7, V8, V9, V10, V11 or V12 (tag=" << tag << ")";
+                tag == kLossyTileLayoutTagV11 || tag == kLossyTileLayoutTagV12 ||
+                tag == kLossyTileLayoutTagV13)
+        << "seed boost must emit V7, V8, V9, V10, V11, V12 or V13 (tag=" << tag << ")";
 
     const uint8_t* drow = decoded->row(128);
     bool seen[256] = {};
@@ -1044,12 +1048,14 @@ TEST(RoundtripTest, CoefficientSignCorruptionRejected) {
                                                payload.size() - syntax->stream_offset));
 
     // V12 (like V8–V11) always carries rANS modes/spans; the packed
-    // readers only apply to V6/V7 tiles.
+    // readers only apply to V6/V7 tiles. V13 is V12 plus tilted
+    // tables, so it carries them too.
     const bool rans_modes_spans = syntax->layout_tag == kLossyTileLayoutTagV8 ||
                                   syntax->layout_tag == kLossyTileLayoutTagV9 ||
                                   syntax->layout_tag == kLossyTileLayoutTagV10 ||
                                   syntax->layout_tag == kLossyTileLayoutTagV11 ||
-                                  syntax->layout_tag == kLossyTileLayoutTagV12;
+                                  syntax->layout_tag == kLossyTileLayoutTagV12 ||
+                                  syntax->layout_tag == kLossyTileLayoutTagV13;
     auto y_modes = rans_modes_spans ? read_rans_prediction_modes(reader, y_blocks, "luma")
                                     : read_packed_prediction_modes(reader, y_blocks, "luma");
     ASSERT_TRUE(y_modes.has_value()) << y_modes.error().message;
@@ -2225,15 +2231,16 @@ TEST(RoundtripTest, V7OnlyWhenPlanarOrScaleUsed) {
                          (static_cast<uint32_t>(payload[276]) << 24);
     ASSERT_TRUE(tag == kLossyTileLayoutTagV7 || tag == kLossyTileLayoutTagV8 ||
                 tag == kLossyTileLayoutTagV9 || tag == kLossyTileLayoutTagV10 ||
-                tag == kLossyTileLayoutTagV11 || tag == kLossyTileLayoutTagV12)
-        << "gradient must use V7, V8, V9, V10, V11 or V12";
+                tag == kLossyTileLayoutTagV11 || tag == kLossyTileLayoutTagV12 ||
+                tag == kLossyTileLayoutTagV13)
+        << "gradient must use V7, V8, V9, V10, V11, V12 or V13";
     auto syntax = parse_lossy_tile_syntax(payload);
     ASSERT_TRUE(syntax.has_value()) << syntax.error().message;
     ByteReader reader(std::span<const uint8_t>(payload.data() + syntax->stream_offset,
                                                payload.size() - syntax->stream_offset));
     const bool rans_modes = tag == kLossyTileLayoutTagV8 || tag == kLossyTileLayoutTagV9 ||
                             tag == kLossyTileLayoutTagV10 || tag == kLossyTileLayoutTagV11 ||
-                            tag == kLossyTileLayoutTagV12;
+                            tag == kLossyTileLayoutTagV12 || tag == kLossyTileLayoutTagV13;
     auto y_modes = rans_modes
         ? read_rans_prediction_modes(reader, 64, "luma")
         : read_packed_prediction_modes(reader, 64, "luma");
@@ -2857,9 +2864,10 @@ TEST(RoundtripTest, AdaptiveChromaSubsamplingMixedRoundtrip) {
     ASSERT_TRUE(file.has_value()) << file.error().message;
     ASSERT_EQ(file->tile_chunks.size(), 2u);
 
-    // Tile 0 (flat chroma) must be V11 or V12 with the 420 flag
-    // (V12 when the merged coefficient streams win); tile 1
-    // (busy chroma) must stay a legacy layout (444).
+    // Tile 0 (flat chroma) must be V11, V12, or V13 with the 420 flag
+    // (V12 when the merged coefficient streams win, V13 when the
+    // tilted tables win on top); tile 1 (busy chroma) must stay a
+    // legacy layout (444).
     int subsampled_count = 0;
     for (const auto& chunk : file->tile_chunks) {
         const uint16_t tile_x = read_le16(chunk.payload.data());
@@ -2867,10 +2875,11 @@ TEST(RoundtripTest, AdaptiveChromaSubsamplingMixedRoundtrip) {
         ASSERT_TRUE(syntax.has_value()) << syntax.error().message;
         const uint8_t layer_flags = chunk.payload[4];
         if (syntax->layout_tag == kLossyTileLayoutTagV11 ||
-            syntax->layout_tag == kLossyTileLayoutTagV12) {
+            syntax->layout_tag == kLossyTileLayoutTagV12 ||
+            syntax->layout_tag == kLossyTileLayoutTagV13) {
             ++subsampled_count;
-            EXPECT_EQ(tile_x, 0u) << "only the flat-chroma tile may be V11/V12";
-            EXPECT_NE(layer_flags & TILE_CHROMA_420, 0u) << "V11/V12 420 tile must carry the flag";
+            EXPECT_EQ(tile_x, 0u) << "only the flat-chroma tile may be V11/V12/V13";
+            EXPECT_NE(layer_flags & TILE_CHROMA_420, 0u) << "V11/V12/V13 420 tile must carry the flag";
         } else {
             EXPECT_EQ(tile_x, 1u) << "the busy-chroma tile must stay legacy";
             EXPECT_EQ(layer_flags & TILE_CHROMA_420, 0u);
@@ -2916,7 +2925,10 @@ TEST(RoundtripTest, MergedRansStreamsTileLayoutV12) {
 
     auto syntax = parse_lossy_tile_syntax(file->tile_chunks.front().payload);
     ASSERT_TRUE(syntax.has_value()) << syntax.error().message;
-    EXPECT_EQ(syntax->layout_tag, kLossyTileLayoutTagV12)
+    // V12 or V13: both are the merged-rANS layout (V13 adds tilted
+    // tables on top); the photo tile must take one of them at q75.
+    EXPECT_TRUE(syntax->layout_tag == kLossyTileLayoutTagV12 ||
+                syntax->layout_tag == kLossyTileLayoutTagV13)
         << "photo tile must take the merged-rANS layout at q75";
     EXPECT_TRUE(syntax->merged_rans_streams);
 
@@ -2994,15 +3006,16 @@ TEST(RoundtripTest, V11FlagMismatchRejected) {
         auto syntax = parse_lossy_tile_syntax(chunk.payload);
         ASSERT_TRUE(syntax.has_value()) << syntax.error().message;
         if (syntax->layout_tag == kLossyTileLayoutTagV11 ||
-            syntax->layout_tag == kLossyTileLayoutTagV12) {
+            syntax->layout_tag == kLossyTileLayoutTagV12 ||
+            syntax->layout_tag == kLossyTileLayoutTagV13) {
             chunk.payload[4] &= static_cast<uint8_t>(~TILE_CHROMA_420);
             cleared = true;
         }
     }
-    ASSERT_TRUE(cleared) << "test image must contain a V11 or V12 tile";
+    ASSERT_TRUE(cleared) << "test image must contain a V11, V12, or V13 tile";
     auto broken = write_container(*file);
     auto decoded = decode(*broken);
-    EXPECT_FALSE(decoded.has_value()) << "V11/V12 flag/block-count mismatch must be rejected";
+    EXPECT_FALSE(decoded.has_value()) << "V11/V12/V13 flag/block-count mismatch must be rejected";
 }
 
 TEST(RoundtripTest, UnknownLossyLayoutTagRejected) {

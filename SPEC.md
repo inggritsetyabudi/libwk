@@ -1,4 +1,4 @@
-# WK Image Format — Bitstream Specification v0.2.12
+# WK Image Format — Bitstream Specification v0.2.13
 
 **MIME type:** `image/x-wk`  
 **File extension:** `.wk`  
@@ -31,6 +31,8 @@
 **v0.2.12 changes:** lossy layout `0x3c4d4843` (V12) merges the coefficient rANS streams: each coefficient payload carries one rANS stream instead of one per coefficient position (see Section 3.2 items 6–7). The per-position tables are unchanged and still serialized in position order, all before the merged stream; the segment boundaries derive from the already-decoded spans and presence maps, so no extra signalling bytes are needed. V12 is V11 in every other respect (flags byte, quant-scale streams, superblock quant map always present, rANS modes and spans, CCLM allowed, per-tile chroma subsampling via `layer_flags` bit 3). The encoder writes V12 only when the whole tile is strictly smaller, measured on true bytes including the sections V12 adds when the tile would otherwise take a lower layout, so no tile can regress. Decoded pixels are identical to V11 for the same quant/modes — the re-coding is lossless. Measured 2026-11-29 (6 benchmark photos, shipped encoder): q75 files −10,623 B (−1.19%), round-trip 6/6, decoded pixels bit-identical to V11. A V12 tile is rejected by decoders that do not know layout `0x3c4d4843` (clean failure, never silent garbage); V1–V11 files decode unchanged.
 
 **v0.2.12 changes:** lossless BEST paths (Section 3.3): transform-flags bit 2 selects the BEST payload — a per-tile winning-only choice among four residual coders (PLAIN, GC1 gradient contexts, COMB2, RLE-zero) over the best-of-3 predictor (SELECT/MED/CLAMP_ADD). The encoder writes bit 2 only when a BEST path is strictly smaller than the legacy payload for that tile, so tiles where PLAIN wins pay no overhead and decode identically to before. A decoder that does not know bit 2 rejects such tiles cleanly (reserved-bits rule, Section 3.3 item 1). The palette path is unchanged and never carries bit 2. Measured 2026-11-29 (true rANS sizes, 19 images): lossless foto6 −7.12% deployable (−374,784 B from 5,260,954 B), out-of-corpus −6.47%, mixed content −13.14%, round-trip bit-exact 19/19, lossy knock-on 0 B. The container format (`0x0001`) is unchanged and files without bit 2 decode identically. Section 5.5 is corrected: the lossless context text was aspirational (no code implemented it); the implemented mechanism is GC1 (Section 3.3 item 5).
+
+**v0.2.13 changes:** lossy layout `0x3d4d4843` (V13) tilts the coefficient magnitude tables by causal prefix energy (see Section 3.2 item 7): each magnitude symbol is coded with a table re-weighted from the position's base table by a spec-baked multiplier indexed by (plane group, coefficient band, prefix-energy bucket, magnitude class), so a textured block's magnitudes cost fewer bits than under the untilted table and a quiet block's cost fewer still — the coefficients themselves do not change, so decoded pixels are identical to V12 for the same quant/modes (ΔPSNR 0 by construction). V13 is V12 in every other respect (flags byte, quant-scale streams, superblock quant map always present, rANS modes and spans, CCLM allowed, per-tile chroma subsampling via `layer_flags` bit 3). The alpha magnitude streams are NOT tilted (the tilt was measured on luma and chroma only). The encoder writes V13 only at 8-bit and only when the whole tile is strictly smaller, measured on true bytes, so no tile can regress. A V13 tile is rejected by decoders that do not know layout `0x3d4d4843` (clean failure, never silent garbage); V1–V12 files decode unchanged. Measured 2026-11-30 (6 benchmark photos + 8 out-of-corpus files, shipped encoder, tilt retrained on main 1873ee1f — the retrain reproduced the probe's multipliers byte-for-byte): q75 files −17,271 B (−1.96% of 882,072 B) on the corpus and −5,583 B (−0.95% of 586,601 B) out-of-corpus; q50 −6,847 B and q85 −22,978 B on the same corpus; round-trip bit-exact, decoded pixels bit-identical to V12 (ΔPSNR 0.00).
 
 ---
 
@@ -126,7 +128,7 @@ drops the whole 24 B META chunk.
 | 4      | 1    | layer_flags     | uint8  |
 | 5      | 4    | compressed_size | uint32 |
 
-`layer_flags`: bit0 = has base layer, bit1 = has refinement layers, bit2 = has alpha plane, bit3 = this tile's chroma is YUV420 (only meaningful in layouts V11 and V12; see Section 3.2).
+`layer_flags`: bit0 = has base layer, bit1 = has refinement layers, bit2 = has alpha plane, bit3 = this tile's chroma is YUV420 (only meaningful in layouts V11, V12, and V13; see Section 3.2).
 
 ### 3.2 Lossy Tile Payload
 
@@ -145,6 +147,7 @@ drops the whole 24 B META chunk.
    - Layout tag `0x3a4d4843` (V10, CCLM) is identical to `0x394D4843` (V9) in every respect, except that the chroma prediction mode stream may contain mode 14 (CCLM, see Section 6). The superblock quant map section is always present in V10 (it may be empty, `count` 0), so the decoder always reads it there, keeping the layout fixed. The encoder writes V10 only when at least one chroma block's RDO picks CCLM; otherwise it writes V9/V8/V7/V6 as before. The mode streams are rANS-coded in V10 (as in V8/V9), with a 15-symbol alphabet (modes 0–14). A V10 tile is rejected by decoders that do not know layout `0x3a4d4843` (clean failure, never silent garbage); V1–V9 files decode unchanged.
    - Layout tag `0x3b4d4843` (V11, per-tile chroma subsampling) is identical to `0x3a4d4843` (V10) in every respect, except that the tile's chroma subsampling is determined by `layer_flags` bit 3 in the tile header (Section 3.1): set means the tile's chroma is YUV420, clear means YUV444. The decoder MUST use the flag and MUST reject a V11 tile whose chroma block dimensions do not match the flagged subsampling. Each 420 tile's chroma is upsampled to the tile's full-resolution region with the same clamped Catmull-Rom bicubic filter as `upsample_420` (Section 9.1), with sample coordinates clamped to the tile's own chroma plane (so a V11 tile decodes independently of its neighbours). The encoder writes V11 for a tile whose chroma is subsampled; a tile that is YUV444 is written as V11 only when its chroma block dimensions are ambiguous (tile width and height both ≤ 8px, where the 444 and 420 block counts coincide), so the flag — not the block counts — decides. A V11 tile is rejected by decoders that do not know layout `0x3b4d4843` (clean failure, never silent garbage); V1–V10 files decode unchanged.
    - Layout tag `0x3c4d4843` (V12, merged coefficient rANS streams) is identical to `0x3b4d4843` (V11) in every respect, except that each coefficient payload carries one merged rANS stream instead of one rANS stream per coefficient position (see items 6–7). The flags byte, the two quant-scale streams, the superblock quant map (always present, possibly empty), the rANS-coded mode and span streams, the CCLM mode, and the per-tile chroma subsampling flag are all exactly as in V11. The encoder writes V12 only when the whole tile is strictly smaller, measured on true bytes (see the v0.2.12 changelog); a tile that does not shrink stays on its lower layout. A V12 tile is rejected by decoders that do not know layout `0x3c4d4843` (clean failure, never silent garbage); V1–V11 files decode unchanged.
+   - Layout tag `0x3d4d4843` (V13, prefix-energy tilt) is identical to `0x3c4d4843` (V12) in every respect, except that each luma and chroma magnitude symbol in the merged rANS stream is coded with a tilted table derived from that position's base table (see the tilt rule in item 7); the alpha payload's magnitude symbols use the base tables, exactly as in V12. The tilted tables are NOT serialized: the decoder rebuilds them from the position's base table (already in the file) and the spec-baked multipliers, so a V13 tile costs 0 extra bytes of signalling. The encoder writes V13 only at 8-bit and only when the whole tile is strictly smaller than the best lower layout, measured on true bytes (the same promotion accounting as V12). A V13 tile is rejected by decoders that do not know layout `0x3d4d4843` (clean failure, never silent garbage); V1–V12 files decode unchanged.
    - Layout tag `0x314D4843` is the legacy layout and stores one `uint8` prediction mode per block.
    - One stream is stored for luma blocks and one stream is stored for chroma blocks.
 5. **Coefficient span streams**:
@@ -184,8 +187,8 @@ drops the whole 24 B META chunk.
    - Table encoding `5` is only valid for inline adaptive tables and only after a previous table has already been serialized in the same plane or shared-chroma payload.
    - Table encoding `6` is only valid for inline adaptive tables and only after a previous table has already been serialized in the same plane or shared-chroma payload.
    - Table encoding `7` is only valid for lossy coefficient tables in a table bank (inline or banked mode); the lossless path never writes it. The decoder rebuilds the table from the parameters with `limit` the magnitude limit from the FHDR bit depth and `split` the split magnitude/sign flag: the fitted magnitude at `m` is `z` for `m = 0`, `p1` for `m = 1`, and `rest · (1 − r) · r^(m−2)` for `m ≥ 2`, where `rest = 4096 − z − p1` and `r = r_byte / 255`. Counts are `llround` of the fitted magnitude (split coding) or of half of it on each side of the offset (non-split coding), floored to at least 1 for every magnitude up to `max_mag`, stopping once the table holds 4096 nonzero symbols; the counts are then normalized to the rANS table size of 4096 exactly as for an exact table. The reader rejects `z > 4096`, `p1 > 4096`, `z + p1 > 4096`, or `max_mag > limit`. The encoder rule is winning-only (see the v0.2.10 changelog): an entry is replaced only when the measured total payload shrinks.
-   - If syntax flag bit `5` is set and a coefficient context resolves to an adaptive single-symbol table, the context omits the `uint32` rANS byte count and rANS payload entirely. This elision does not apply in layout V12: a single-symbol context encodes its symbols in the merged stream at ~0 bits, so no per-position stream bytes exist to omit.
-   - In layout V12 the per-position coefficient tables are still serialized in position order (with the same table-bank, significance-map, and adaptive-sign rules as V11), all before the single merged rANS stream. The merged section layout per payload is: presence bytes per position in order (shared chroma: Cb then Cr per position), then one `uint32` size + the merged rANS stream, then sign bits per position in order (shared chroma: Cb then Cr per position).
+   - If syntax flag bit `5` is set and a coefficient context resolves to an adaptive single-symbol table, the context omits the `uint32` rANS byte count and rANS payload entirely. This elision does not apply in layouts V12 and V13: a single-symbol context encodes its symbols in the merged stream at ~0 bits, so no per-position stream bytes exist to omit.
+   - In layouts V12 and V13 the per-position coefficient tables are still serialized in position order (with the same table-bank, significance-map, and adaptive-sign rules as V11), all before the single merged rANS stream. The merged section layout per payload is: presence bytes per position in order (shared chroma: Cb then Cr per position), then one `uint32` size + the merged rANS stream, then sign bits per position in order (shared chroma: Cb then Cr per position).
    - If syntax flag bit `6` is set, each coefficient context with active blocks writes a presence stream before the entropy stream:
      - `0`: all active coefficients are zero
      - `1`: all active coefficients are non-zero
@@ -215,7 +218,74 @@ drops the whole 24 B META chunk.
    - If syntax flag bit `6` is set, the entropy stream encodes only coefficients whose presence bit is `1`; zero-valued active blocks are reconstructed from the presence stream without consuming rANS symbols.
    - If syntax flag bit `7` is set and syntax flag bit `2` is also set, the sign-mode flags can suppress the packed sign payload entirely for contexts whose non-zero magnitudes are all positive or all negative.
    - In layout V12 each coefficient payload carries one merged rANS stream for all its coefficient positions instead of one stream per position. The encoder writes the segments in reverse position order (`limit − 1` down to `0`), with the symbols reversed within each segment; the decoder reads them forward (`0` up to `limit − 1`), switching tables at the segment boundaries. The boundaries derive from the already-decoded spans and presence maps, so no extra signalling bytes are stored. A segment with zero symbols is skipped on encode and decodes zero symbols. In a shared-chroma payload, one segment per position holds the Cb symbols followed by the Cr symbols, both under that position's shared table. The merged stream is written as one `uint32` size + the rANS payload (exactly as a single per-position stream is written in V6–V11); an empty payload still carries the 4-byte rANS state, so the merged section is never smaller than 4 bytes.
-8. **Optional alpha extension**: present when `layer_flags & 0x04` is set. The extension stores 64 x uint16 alpha quantization steps, then an alpha prediction mode stream using the same layout-tag-defined signaling (packed for V1–V7, rANS-coded for V8, V9, V10, V11, and V12), then an alpha coefficient-span stream when the layout tag is `0x334D4843`, `0x344D4843`, `0x354D4843`, `0x364D4843`, `0x374D4843`, `0x384D4843`, `0x394D4843`, `0x3a4d4843`, `0x3b4d4843`, or `0x3c4d4843` (adaptive for V3–V7, rANS-coded for V8, V9, V10, V11, and V12), then an alpha maximum coefficient extent when the layout tag is `0x354D4843` or when layout tag `0x364D4843`, `0x374D4843`, `0x384D4843`, `0x394D4843`, `0x3a4d4843`, `0x3b4d4843`, or `0x3c4d4843` has syntax flag bit `1` set, then one rANS-coded coefficient stream per coefficient position on the full-resolution alpha grid (a single merged stream in V12, see item 7).
+
+   **Tilt rule (V13 only).** For a magnitude symbol at coefficient position `p` in a block, let `pg` be 0 for the luma payload and 1 for a chroma payload (Cb and Cr tilt independently, each from its own plane's prefix, under the position's shared base table). Let `band(p)` be 0 for `p = 0` (DC), 1 for `p = 1..5` (LF), 2 for `p = 6..15` (MF), 3 for `p = 16..35` (HF1), 4 for `p = 36..63` (HF2). Let the prefix energy `e` be the sum of |q| over the block's positions below `p` (zigzag order, the stream's own order); its bucket is 0 for `e = 0`, 1 for `e = 1`, 2 for `e = 2..3`, 3 for `e = 4..7`, 4 for `e = 8..15`, 5 for `e >= 16`. Let the magnitude class of a magnitude `m` be 0 for `m = 0`, 1 for `m = 1`, 2 for `m = 2..3`, 3 for `m = 4..7`, 4 for `m = 8..15`, 5 for `m >= 16`. Position `p = 0` uses the base table (no prefix exists). For `p > 0` the tilted table is built from the base table's frequencies `f[m]` (12-bit, summing to 4096) as follows. In the split alphabet (1025 symbols, magnitudes 0..1024): `pm[m] = f[m]/4096 · t[pg][band][bucket][class(m)]`, normalized to sum 1, then `counts[m] = max(1, round(pm[m] · 2^24))` for `pm[m] > 0`, else 0. In the signed alphabet (2049 symbols, values -1024..1024 at symbol value + 1024): first the magnitude distribution `pmag[m] = P(|m|) · t[pg][band][bucket][class(m)]` with `P(0) = f[1024]/4096` and `P(m) = (f[1024+m] + f[1024-m])/4096` for `m > 0`, normalized to sum 1; then `counts[1024] = max(1, round(pmag[0] · 2^24))` and for `m > 0`, `counts[1024+m] = max(1, round(pmag[m] · f[1024+m]/(f[1024+m]+f[1024-m]) · 2^24))` and `counts[1024-m] = max(1, round(pmag[m] · f[1024-m]/(f[1024+m]+f[1024-m]) · 2^24))`, so the conditional sign split of the base table is preserved. The tilted table is then built from `counts` with `RansTable::build_from_counts` (12-bit). The multipliers `t` are all strictly positive, so a tilted table has exactly the same nonzero support as its base table. The decoder computes the bucket from the already-decoded prefix (decode proceeds in position order, so positions below `p` are known when position `p` is decoded); the encoder computes it from the block's own coefficients. The multipliers (Q24 fixed point, stored value = `t · 2^24`; band 0 is all 1, unused because `p = 0` uses the base table) are:
+
+   ```
+   pg=0 (luma):
+     band 0 bucket 0: 16777216, 16777216, 16777216, 16777216, 16777216, 16777216
+     band 0 bucket 1: 16777216, 16777216, 16777216, 16777216, 16777216, 16777216
+     band 0 bucket 2: 16777216, 16777216, 16777216, 16777216, 16777216, 16777216
+     band 0 bucket 3: 16777216, 16777216, 16777216, 16777216, 16777216, 16777216
+     band 0 bucket 4: 16777216, 16777216, 16777216, 16777216, 16777216, 16777216
+     band 0 bucket 5: 16777216, 16777216, 16777216, 16777216, 16777216, 16777216
+     band 1 bucket 0: 20588336, 20051048, 15412343, 8578097, 5009180, 3014507
+     band 1 bucket 1: 19399770, 19608009, 16145350, 10389087, 6350453, 4566597
+     band 1 bucket 2: 19106297, 19143781, 16048788, 11891292, 7879448, 5027221
+     band 1 bucket 3: 18912438, 18404498, 15663713, 13926854, 10102147, 7029240
+     band 1 bucket 4: 15324985, 15656562, 18803946, 19277010, 18472380, 14466783
+     band 1 bucket 5: 8595602, 9051779, 18188531, 33031204, 48900519, 63376689
+     band 2 bucket 0: 28335438, 4148023, 503121, 508857, 2396802, 37610620
+     band 2 bucket 1: 27258561, 6395116, 387603, 168009, 791352, 12417900
+     band 2 bucket 2: 23953702, 12368050, 1293115, 124955, 235423, 3694256
+     band 2 bucket 3: 21511273, 16285489, 3044812, 303553, 62165, 975488
+     band 2 bucket 4: 19400439, 17939829, 8257979, 1670646, 233272, 488066
+     band 2 bucket 5: 13443753, 16897397, 26148611, 30320435, 31148793, 31252356
+     band 3 bucket 0: 26252673, 2111319, 198362, 822989, 6126140, 251310965
+     band 3 bucket 1: 25937050, 3011777, 125353, 346721, 2580913, 105876096
+     band 3 bucket 2: 25088201, 4981136, 343544, 167687, 1248223, 51205530
+     band 3 bucket 3: 22249623, 11403819, 1144011, 95565, 474245, 19454815
+     band 3 bucket 4: 20789488, 14077848, 3136829, 478271, 136928, 5617170
+     band 3 bucket 5: 15553471, 17896945, 20378275, 20891561, 20971163, 20971163
+     band 4 bucket 0: 25186411, 3099029, 268888, 3518669, 671010123, 3355050615
+     band 4 bucket 1: 25137111, 3392112, 120622, 1578458, 301011951, 1505059754
+     band 4 bucket 2: 24847499, 4110143, 66040, 864203, 164803534, 824017671
+     band 4 bucket 3: 23819661, 6409767, 74617, 976437, 186206591, 931032953
+     band 4 bucket 4: 21965246, 10494250, 443443, 552657, 105391602, 526958009
+     band 4 bucket 5: 16127016, 17719361, 18345040, 18359019, 18359019, 18359019
+   pg=1 (chroma):
+     band 0 bucket 0: 16777216, 16777216, 16777216, 16777216, 16777216, 16777216
+     band 0 bucket 1: 16777216, 16777216, 16777216, 16777216, 16777216, 16777216
+     band 0 bucket 2: 16777216, 16777216, 16777216, 16777216, 16777216, 16777216
+     band 0 bucket 3: 16777216, 16777216, 16777216, 16777216, 16777216, 16777216
+     band 0 bucket 4: 16777216, 16777216, 16777216, 16777216, 16777216, 16777216
+     band 0 bucket 5: 16777216, 16777216, 16777216, 16777216, 16777216, 16777216
+     band 1 bucket 0: 25104945, 13899338, 6970220, 2772244, 1518670, 930099
+     band 1 bucket 1: 19784945, 19645169, 10202145, 4607337, 2000419, 1642227
+     band 1 bucket 2: 18707256, 18958588, 13769683, 6755650, 3609298, 3076511
+     band 1 bucket 3: 14537585, 18589029, 22143143, 16647038, 9844155, 5626909
+     band 1 bucket 4: 9667042, 14741820, 31466134, 39152765, 29275519, 21103227
+     band 1 bucket 5: 4562363, 7989097, 26751273, 66905746, 108148250, 129499229
+     band 2 bucket 0: 25830880, 4065182, 175546, 237572, 778817, 5648769
+     band 2 bucket 1: 23912482, 9257917, 475631, 229888, 502418, 3644045
+     band 2 bucket 2: 22034412, 14030169, 1395763, 111376, 146046, 1059276
+     band 2 bucket 3: 19567304, 19333534, 4170829, 476666, 97664, 472239
+     band 2 bucket 4: 17456788, 20670512, 11845723, 2788103, 553145, 382092
+     band 2 bucket 5: 12465076, 14465883, 33118089, 41864302, 43703424, 44069449
+     band 3 bucket 0: 20458162, 1653438, 582535, 7621592, 199976045, 2799664632
+     band 3 bucket 1: 20351457, 3264372, 335444, 4388783, 115153301, 1612146215
+     band 3 bucket 2: 19767239, 8455752, 101232, 1324466, 34751462, 486520464
+     band 3 bucket 3: 18699426, 16556383, 314320, 391658, 10276356, 143868979
+     band 3 bucket 4: 17776253, 23091475, 945621, 153690, 4032525, 56455353
+     band 3 bucket 5: 16110600, 15495859, 23994677, 24294610, 24294610, 24294610
+     band 4 bucket 0: 16994626, 8220835840, 3004142, 167772160, 8220835840, 8220835840
+     band 4 bucket 1: 17927920, 3345029756, 1222375, 68265913, 3345029756, 3345029756
+     band 4 bucket 2: 18266690, 1312663909, 959374, 26789059, 1312663909, 1312663909
+     band 4 bucket 3: 18375786, 502621051, 1102038, 10257572, 502621051, 502621051
+     band 4 bucket 4: 18272192, 135653563, 2627312, 2768440, 135653563, 135653563
+     band 4 bucket 5: 16440255, 20357144, 19925675, 20357144, 20357144, 20357144
+   ```
+8. **Optional alpha extension**: present when `layer_flags & 0x04` is set. The extension stores 64 x uint16 alpha quantization steps, then an alpha prediction mode stream using the same layout-tag-defined signaling (packed for V1–V7, rANS-coded for V8, V9, V10, V11, V12, and V13), then an alpha coefficient-span stream when the layout tag is `0x334D4843`, `0x344D4843`, `0x354D4843`, `0x364D4843`, `0x374D4843`, `0x384D4843`, `0x394D4843`, `0x3a4d4843`, `0x3b4d4843`, `0x3c4d4843`, or `0x3d4d4843` (adaptive for V3–V7, rANS-coded for V8, V9, V10, V11, V12, and V13), then an alpha maximum coefficient extent when the layout tag is `0x354D4843` or when layout tag `0x364D4843`, `0x374D4843`, `0x384D4843`, `0x394D4843`, `0x3a4d4843`, `0x3b4d4843`, `0x3c4d4843`, or `0x3d4d4843` has syntax flag bit `1` set, then one rANS-coded coefficient stream per coefficient position on the full-resolution alpha grid (a single merged stream in V12 and V13, see item 7; the alpha stream is never tilted).
 
 ### 3.3 Lossless Tile Payload
 
