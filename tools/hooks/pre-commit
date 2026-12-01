@@ -1,0 +1,112 @@
+#!/bin/sh
+# libwk pre-commit hook — fast checks (seconds) that catch mistakes this
+# repo has actually made. Full tests stay in ctest, never here.
+# Installed by tools/install-hooks.sh into <git-common-dir>/hooks/.
+# Bypass for emergencies only: git commit --no-verify.
+#
+# Checks (all on what is STAGED, except check 3):
+#   1. Version consistency: SPEC.md, include/wk/wk.hpp and CMakeLists.txt
+#      must carry the same version. (PR #55: wk::version() stayed at
+#      0.2.8 while SPEC.md had moved to 0.2.13.)
+#   2. Whitespace: git's own --check on added lines.
+#   3. Source lists: cmake/check_source_lists.py — the repo's single
+#      source of truth (cmake/wk_sources.txt) vs the tree. This one
+#      reads the working tree, like the CTest source_lists_test does;
+#      the configure-time drift check is the backstop for staged-vs-disk
+#      divergence.
+# The hook is quiet on success and reports every failing check at once.
+
+set -u
+
+REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+cd "$REPO_ROOT" || exit 0
+FAIL=0
+
+# is_staged <path> — true when the path is staged (added, copied,
+# modified, renamed, or type-changed; not deleted).
+is_staged() {
+    [ -n "$(git diff --cached --name-only --diff-filter=ACMR -- "$1")" ]
+}
+
+# --- 1. Version consistency ---------------------------------------------
+# Runs only when a version carrier is staged. Compares the STAGED
+# content of each carrier (HEAD version when not staged), so a SPEC.md
+# bump without the matching code bump fails right here.
+SPEC_FILE=SPEC.md
+HPP_FILE=include/wk/wk.hpp
+CMAKE_FILE=CMakeLists.txt
+
+if is_staged "$SPEC_FILE" || is_staged "$HPP_FILE" || is_staged "$CMAKE_FILE"; then
+    # version_of <path> <pattern> — prints the bare version (e.g. 0.2.13).
+    # Return 0: version found. Return 2: file staged for deletion (skip).
+    # Return 1: file present but version unreadable (pattern outdated).
+    version_of() {
+        _path="$1"
+        _pattern="$2"
+        _content=""
+        if git diff --cached --name-only --diff-filter=D -- "$_path" | grep -q .; then
+            return 2
+        fi
+        if _content=$(git show ":$_path" 2>/dev/null); then
+            :
+        elif _content=$(git show "HEAD:$_path" 2>/dev/null); then
+            :
+        else
+            return 1
+        fi
+        _line=$(printf '%s\n' "$_content" | grep -m1 -E "$_pattern") || return 1
+        _ver=$(printf '%s\n' "$_line" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+        [ -n "$_ver" ] || return 1
+        printf '%s' "$_ver"
+    }
+
+    V_SPEC="?"; V_HPP="?"; V_CMAKE="?"
+    STAGED_UNKNOWN=""
+    V=$(version_of "$SPEC_FILE" 'Bitstream Specification v'); RC=$?
+    if [ "$RC" -eq 0 ]; then V_SPEC="$V"; elif [ "$RC" -eq 1 ]; then STAGED_UNKNOWN="$STAGED_UNKNOWN $SPEC_FILE"; fi
+    V=$(version_of "$HPP_FILE" 'std::string_view version\(\)'); RC=$?
+    if [ "$RC" -eq 0 ]; then V_HPP="$V"; elif [ "$RC" -eq 1 ]; then STAGED_UNKNOWN="$STAGED_UNKNOWN $HPP_FILE"; fi
+    V=$(version_of "$CMAKE_FILE" '^project\(wk VERSION'); RC=$?
+    if [ "$RC" -eq 0 ]; then V_CMAKE="$V"; elif [ "$RC" -eq 1 ]; then STAGED_UNKNOWN="$STAGED_UNKNOWN $CMAKE_FILE"; fi
+
+    if [ -n "$STAGED_UNKNOWN" ]; then
+        echo "pre-commit: cannot read the version from:$STAGED_UNKNOWN" >&2
+        echo "pre-commit: the hook's pattern for that file may be outdated — update tools/hooks/pre-commit" >&2
+        FAIL=1
+    elif [ "$V_SPEC" != "?" ] && [ "$V_HPP" != "?" ] && [ "$V_CMAKE" != "?" ] \
+        && { [ "$V_SPEC" != "$V_HPP" ] || [ "$V_SPEC" != "$V_CMAKE" ]; }; then
+        echo "pre-commit: version mismatch:" >&2
+        echo "pre-commit:   SPEC.md=$V_SPEC  include/wk/wk.hpp=$V_HPP  CMakeLists.txt=$V_CMAKE" >&2
+        echo "pre-commit: bump the lagging file(s) so all three agree, git add them, and commit again." >&2
+        FAIL=1
+    fi
+    unset V_SPEC V_HPP V_CMAKE STAGED_UNKNOWN
+fi
+
+# --- 2. Whitespace on added lines ---------------------------------------
+# git's own check: trailing whitespace, spaces before tabs. Only added
+# lines are flagged, so pre-existing whitespace elsewhere never blocks.
+if ! WS_OUT=$(git diff --cached --check 2>&1); then
+    WS_OUT=${WS_OUT:-"(no details)"}
+    echo "pre-commit: whitespace errors in staged changes:" >&2
+    printf '%s\n' "$WS_OUT" >&2
+    echo "pre-commit: fix the lines above (trailing spaces/tabs on added lines), git add, and commit again." >&2
+    FAIL=1
+fi
+
+# --- 3. Source lists vs the tree ----------------------------------------
+# Same checker the CTest source_lists_test runs. Fast (~0.2 s) and
+# dependency-free beyond python3. If python3 is missing, warn and skip,
+# mirroring what the CTest does (it skips the test, it does not fail).
+if command -v python3 >/dev/null 2>&1; then
+    if ! SL_OUT=$(python3 cmake/check_source_lists.py 2>&1); then
+        echo "pre-commit: source lists disagree with the tree:" >&2
+        printf '%s\n' "$SL_OUT" >&2
+        echo "pre-commit: add the file to cmake/wk_sources.txt in its section (or remove the stale entry), git add, and commit again." >&2
+        FAIL=1
+    fi
+else
+    echo "pre-commit: warning: python3 not found, skipping source-list check (ctest source_lists_test also skips)" >&2
+fi
+
+exit "$FAIL"

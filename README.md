@@ -423,6 +423,16 @@ round-trips, malformed entropy-stream and container rejection, metadata
 round-trips, metric correctness checks, and JPEG integration on the bundled
 sample photos.
 
+### Pre-commit hook
+
+A fast pre-commit hook lives in `tools/hooks/pre-commit` (plain git hooks
+— no Node, no Husky). It runs in seconds on staged changes only: version
+consistency between `SPEC.md`, `include/wk/wk.hpp` and `CMakeLists.txt`;
+whitespace on added lines; and `cmake/wk_sources.txt` against the tree
+(the same `cmake/check_source_lists.py` that `source_lists_test` runs).
+Install it with `bash tools/install-hooks.sh`. Full tests stay in `ctest`;
+the hook never builds or runs them.
+
 ## Benchmark
 
 The reproducible benchmark is `benchmark/rd_bench.py` (image set: the six
