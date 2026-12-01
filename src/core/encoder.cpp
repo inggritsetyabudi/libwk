@@ -22,6 +22,7 @@
 #include "lossy_tile_encode.h"
 #include "threading.h"
 #include <wk/wk.h>
+#include <wk/wk.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -1172,7 +1173,8 @@ void wk_free(void* ptr) {
 }
 
 const char* wk_version(void) {
-    return "0.2.8";
+    // Single source of truth: the C++ API literal in <wk/wk.hpp>.
+    return wk::version().data();
 }
 
 }
