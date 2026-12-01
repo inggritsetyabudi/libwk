@@ -3198,6 +3198,14 @@ AnimFixture build_anim_fixture(const std::vector<AnimFrameSpec>& specs,
             first = false;
         }
 
+        // The repackage KEEPS the encoder's GRUP chunk: one section
+        // per frame, taken from each still's own groups — the FHDR
+        // flag claiming it must agree, like HAS_WKMETA above.
+        EXPECT_TRUE(parsed->groups.has_value());
+        if (!parsed->groups) return out;
+        if (!file.groups) file.groups = GroupMap{};
+        file.groups->sections.push_back(parsed->groups->sections[0]);
+
         AnimFrame frame;
         frame.delay_ms = 100;
         frame.blend_mode = spec.blend_mode;

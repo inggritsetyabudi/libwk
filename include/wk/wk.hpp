@@ -447,6 +447,6 @@ namespace wk
 
     [[nodiscard]] Result<AnimationInfo> get_animation_info(std::span<const uint8_t> data);
 
-    constexpr std::string_view version() { return "0.2.13"; }
+    constexpr std::string_view version() { return "0.2.14"; }
 
 }

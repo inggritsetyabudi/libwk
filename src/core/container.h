@@ -37,6 +37,7 @@ struct WkFile {
   std::vector<uint8_t> c2pa_manifest;
   std::optional<AnimHeader> animation;
   std::optional<RefrMap> refr;
+  std::optional<GroupMap> groups;
   std::vector<Chunk> tile_chunks;
 };
 
@@ -52,6 +53,10 @@ struct WkFile {
 
 [[nodiscard]] std::vector<uint8_t> serialize_refr(const RefrMap &refr);
 [[nodiscard]] Result<RefrMap> parse_refr(std::span<const uint8_t> data, uint32_t frame_count);
+
+[[nodiscard]] std::vector<uint8_t> serialize_grup(const GroupMap &groups);
+[[nodiscard]] Result<GroupMap> parse_grup(std::span<const uint8_t> data,
+                                          uint32_t expected_sections);
 
 [[nodiscard]] std::vector<uint8_t>
 serialize_tile_header(const TileHeader &tile);

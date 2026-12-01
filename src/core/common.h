@@ -370,6 +370,7 @@ namespace wk
     constexpr char CHUNK_PROV[4] = {'P', 'R', 'O', 'V'};
     constexpr char CHUNK_ANIM[4] = {'A', 'N', 'I', 'M'};
     constexpr char CHUNK_REFR[4] = {'R', 'E', 'F', 'R'};
+    constexpr char CHUNK_GRUP[4] = {'G', 'R', 'U', 'P'};
     constexpr char CHUNK_TILE[4] = {'T', 'I', 'L', 'E'};
     constexpr char CHUNK_FEND[4] = {'F', 'E', 'N', 'D'};
 
@@ -394,6 +395,11 @@ namespace wk
     // does not know REFR rejects the file through the required
     // chunk itself, not the flag. #anim #refr #fase9
     constexpr uint16_t FHDR_FLAG_HAS_INTERFRAME_REF = 0x0100;
+    // Bit 9: the file contains a GRUP chunk (uniform tile groups,
+    // SPEC Section 11). Marker only, same pattern as REFR: a
+    // decoder that does not know GRUP rejects the file through the
+    // required chunk itself, not the flag. #g1 #fase10
+    constexpr uint16_t FHDR_FLAG_HAS_GROUPS = 0x0200;
 
     // ITU-T H.273 Table 2 entries only: 0 Reserved, 1 BT.709,
     // 2 Unspecified, 4 BT.470M, 5 BT.601 625, 6 BT.601 525,
@@ -440,6 +446,7 @@ namespace wk
         [[nodiscard]] bool is_tiled() const { return flags & FHDR_FLAG_TILED; }
         [[nodiscard]] bool has_wkmeta() const { return flags & FHDR_FLAG_HAS_WKMETA; }
         [[nodiscard]] bool has_interframe_ref() const { return flags & FHDR_FLAG_HAS_INTERFRAME_REF; }
+        [[nodiscard]] bool has_groups() const { return flags & FHDR_FLAG_HAS_GROUPS; }
         [[nodiscard]] bool full_range() const { return flags & FHDR_FLAG_FULL_RANGE; }
 
         [[nodiscard]] uint32_t tiles_x() const
@@ -526,6 +533,26 @@ namespace wk
     struct RefrMap
     {
         std::vector<std::vector<RefrEntry>> frames;
+    };
+
+    // One GRUP section (SPEC Section 11): the uniform group size
+    // for one frame — groups of group_tiles_x by group_tiles_y
+    // tiles in raster order, edge groups smaller. Both dimensions
+    // are >= 1; the decoder rejects 0.
+    // #g1 #fase10
+    struct GroupSection
+    {
+        uint16_t group_tiles_x = 1;
+        uint16_t group_tiles_y = 1;
+    };
+
+    // The GRUP map of a file: one section per frame, in frame
+    // order. A still image has exactly one section; an animation
+    // has frame_count sections. sections.size() == 1 for stills
+    // when present.
+    struct GroupMap
+    {
+        std::vector<GroupSection> sections;
     };
 
 }
