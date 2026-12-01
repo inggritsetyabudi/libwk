@@ -564,6 +564,8 @@ Result<std::vector<uint8_t>> encode_impl(const Image& image, const EncoderConfig
     // PROV chunk presence, so set it here when a manifest is given.
     if (!config.c2pa_manifest.empty()) fhdr.flags |= wk::FHDR_FLAG_HAS_C2PA;
     fhdr.flags |= FHDR_FLAG_TILED;
+    // #g1: every file declares its groups (SPEC Section 11).
+    fhdr.flags |= wk::FHDR_FLAG_HAS_GROUPS;
 
     WkFile file;
     file.header = fhdr;
@@ -575,6 +577,13 @@ Result<std::vector<uint8_t>> encode_impl(const Image& image, const EncoderConfig
                                           /*allow_palette=*/true, stats);
     if (!frame_tiles) return std::unexpected(frame_tiles.error());
     file.tile_chunks = std::move(frame_tiles->chunks);
+
+    // Uniform 1x1 groups — one group per tile, the G0 contract in
+    // format form. The decoder validates any uniform size; only
+    // the encoder default is 1x1.
+    GroupMap groups;
+    groups.sections.push_back(GroupSection{1, 1});
+    file.groups = std::move(groups);
 
     if (!config.lossless && config.write_quality_score) {
         meta::MetaBlock meta;
@@ -787,6 +796,8 @@ Result<std::vector<uint8_t>> encode_animation_at_tile_size(const EncoderConfig& 
     if (!config.c2pa_manifest.empty()) fhdr.flags |= wk::FHDR_FLAG_HAS_C2PA;
     fhdr.flags |= FHDR_FLAG_TILED;
     fhdr.flags |= wk::FHDR_FLAG_ANIMATED;
+    // #g1: every file declares its groups (SPEC Section 11).
+    fhdr.flags |= wk::FHDR_FLAG_HAS_GROUPS;
 
     WkFile file;
     file.header = fhdr;
@@ -797,6 +808,12 @@ Result<std::vector<uint8_t>> encode_animation_at_tile_size(const EncoderConfig& 
     anim.frame_count = static_cast<uint32_t>(frames.size());
     anim.loop_count = config.animation.loop_count;
     anim.background_rgba = config.animation.background_rgba;
+
+    // One 1x1 group section per frame (SPEC Section 11); see the
+    // still path for why the default is 1x1.
+    GroupMap groups;
+    groups.sections.resize(frames.size(), GroupSection{1, 1});
+    file.groups = std::move(groups);
 
     // The closed-loop simulation below (animation_canvas_before +
     // decode_frame_pixels) reads file.animation and file.refr, so both

@@ -1,4 +1,4 @@
-# WK Image Format — Bitstream Specification v0.2.13
+# WK Image Format — Bitstream Specification v0.2.14
 
 **MIME type:** `image/x-wk`  
 **File extension:** `.wk`  
@@ -34,6 +34,8 @@
 
 **v0.2.13 changes:** lossy layout `0x3d4d4843` (V13) tilts the coefficient magnitude tables by causal prefix energy (see Section 3.2 item 7): each magnitude symbol is coded with a table re-weighted from the position's base table by a spec-baked multiplier indexed by (plane group, coefficient band, prefix-energy bucket, magnitude class), so a textured block's magnitudes cost fewer bits than under the untilted table and a quiet block's cost fewer still — the coefficients themselves do not change, so decoded pixels are identical to V12 for the same quant/modes (ΔPSNR 0 by construction). V13 is V12 in every other respect (flags byte, quant-scale streams, superblock quant map always present, rANS modes and spans, CCLM allowed, per-tile chroma subsampling via `layer_flags` bit 3). The alpha magnitude streams are NOT tilted (the tilt was measured on luma and chroma only). The encoder writes V13 only at 8-bit and only when the whole tile is strictly smaller, measured on true bytes, so no tile can regress. A V13 tile is rejected by decoders that do not know layout `0x3d4d4843` (clean failure, never silent garbage); V1–V12 files decode unchanged. Measured 2026-11-30 (6 benchmark photos + 8 out-of-corpus files, shipped encoder, tilt retrained on main 1873ee1f — the retrain reproduced the probe's multipliers byte-for-byte): q75 files −17,271 B (−1.96% of 882,072 B) on the corpus and −5,583 B (−0.95% of 586,601 B) out-of-corpus; q50 −6,847 B and q85 −22,978 B on the same corpus; round-trip bit-exact, decoded pixels bit-identical to V12 (ΔPSNR 0.00).
 
+**v0.2.14 changes:** formal group structure (Section 11): a file may carry one required GRUP chunk after REFR (when present) and before the first TILE chunk, declaring uniform groups of `group_tiles_x × group_tiles_y` tiles in raster order (edge groups smaller, like edge tiles); the FHDR gains a marker flag bit 9 (`HAS_GROUPS`, Section 2.1). The encoder writes 1×1 groups (one group per tile — the G0 contract in format form); the decoder accepts and validates any uniform size. A decoder that does not know GRUP rejects such files cleanly (unknown required chunk); files without GRUP decode identically. The container format (`0x0001`) is unchanged. Measured 2026-12-01 (6 benchmark photos, 5 configurations): exactly +78 B per configuration (+13 B per file — 9 B framing + 4 B payload), matching the design prediction of 78 B (0.009%) at q75 exactly; decoded pixels bit-identical to the ungrouped files (ΔPSNR 0.00).
+
 ---
 
 ## 1. File Structure
@@ -68,6 +70,7 @@ FILE HEADER (magic + version)
 ├── PROV  — C2PA manifest (optional)
 ├── ANIM  — Animation header (present iff animated)
 ├── REFR  — Inter-frame tile references (present iff the file uses reuse, Section 4.5)
+├── GRUP  — Uniform tile groups (present iff the file declares groups, Section 11)
 ├── TILE  — Tile data (one or more, repeatable)
 ├── TILE  — ...
 └── FEND  — End marker (required, last, zero-byte payload)
@@ -114,6 +117,7 @@ drops the whole 24 B META chunk.
 | 6   | HAS_C2PA       | PROV chunk present |
 | 7   | FULL_RANGE     | Samples use full range (vs limited) |
 | 8   | HAS_INTERFRAME_REF | File contains a REFR chunk (inter-frame tile references, Section 4.5); marker only — an old decoder rejects a REFR file through the chunk itself, not the flag |
+| 9   | HAS_GROUPS | File contains a GRUP chunk (uniform tile groups, Section 11); marker only — an old decoder rejects a grouped file through the chunk itself, not the flag |
 
 ---
 
@@ -810,8 +814,9 @@ A conforming decoder MUST:
     `cicp_transfer` is 16 or 18); and reject a file whose FHDR flags
     disagree with the chunks present: `HAS_WKMETA` must match the
     presence of a META chunk, `ANIMATED` the presence of an ANIM
-    chunk, `HAS_C2PA` the presence of a PROV chunk, and
-    `HAS_INTERFRAME_REF` the presence of a REFR chunk
+    chunk, `HAS_C2PA` the presence of a PROV chunk,
+    `HAS_INTERFRAME_REF` the presence of a REFR chunk, and
+    `HAS_GROUPS` the presence of a GRUP chunk
 13. For an animated file, reject TILE chunks that do not belong to
     exactly one frame: the first frame's `tile_offset` must be 0,
     offsets must be non-decreasing and not exceed the number of
@@ -832,3 +837,60 @@ A conforming decoder MUST:
     position outside the grid, source/target dimension mismatch,
     target outside the grid, double coverage, a frame with neither
     owned chunks nor references, or a flag mismatch)
+15. Reject a GRUP chunk that violates Section 11: more than one
+    GRUP chunk, GRUP not placed after REFR (when present) and
+    before the first TILE chunk, GRUP placed before ANIM, a GRUP
+    payload whose size is not exactly 4 bytes per section (one
+    section for a still image, `frame_count` sections for an
+    animation), or a section with `group_tiles_x` or
+    `group_tiles_y` equal to 0
+16. ROI decode semantics: decoding a sub-rectangle of a still
+    image or of one animation frame and cropping to the rect
+    must give pixels identical to decoding the whole frame and
+    cropping — for files whose tiles are V11/V12/V13 or 444
+    (per-tile chroma path), by decoding only the tiles the rect
+    touches; for legacy-420 files (image-wide 420 subsampling,
+    no V11/V12/V13 tile) by decoding the whole frame and
+    cropping, because the image-wide chroma upsample clamps to
+    the decoded region; for a lossless single-tile frame by
+    decoding the whole frame and cropping
+
+## 11. Groups
+
+A group is a rectangle of whole tiles, aligned to the tile grid: a
+unit of decode work coarser than a tile. Groups partition the tile
+grid — every tile belongs to exactly one group. Groups do NOT
+create parallelism; tile size does (a single-tile image has one
+group no matter how it is grouped).
+
+A file that declares groups carries exactly one GRUP chunk, required
+(chunk flags 0), placed after REFR (when present) and before the
+first TILE chunk. A file without a GRUP chunk is valid and decodes
+identically; the chunk only declares structure the decoder may use.
+
+Payload: one section per frame, in frame order — a single section
+for a still image, `frame_count` sections for an animation. Each
+section is 4 bytes:
+
+| Offset | Size | Field | Type |
+|--------|------|-------|------|
+| 0      | 2    | group_tiles_x | uint16 — group width in tiles, >= 1 |
+| 2      | 2    | group_tiles_y | uint16 — group height in tiles, >= 1 |
+
+Groups are UNIFORM: the tile grid is divided into groups of
+`group_tiles_x × group_tiles_y` tiles in raster order; a group at
+the right or bottom edge is smaller when the grid does not divide
+evenly, exactly like an edge tile. The number of groups is
+`ceil(tiles_x / group_tiles_x) × ceil(tiles_y / group_tiles_y)`.
+For an animation, section k applies to frame k's rectangle grid
+(owned + referenced tiles); a group never spans frames.
+
+Semantics: a group is a decode-work unit only. It changes no pixel:
+tiles decode exactly as without GRUP, in any order — a decoder may
+decode groups in parallel or one at a time, and may skip groups
+entirely for ROI decode (Section 10 rule 16). A decoder MUST
+ignore the grouping for pixel purposes and MUST validate it per
+Section 10 rule 15. The FHDR `HAS_GROUPS` flag (bit 9,
+Section 2.1) is a marker only: an old decoder rejects a grouped
+file through the chunk itself (unknown required chunk,
+Section 10 rule 4), not the flag.

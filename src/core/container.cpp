@@ -339,6 +339,53 @@ namespace wk
         return refr;
     }
 
+    std::vector<uint8_t> serialize_grup(const GroupMap &groups)
+    {
+        ByteWriter w;
+        for (const auto &s : groups.sections)
+        {
+            w.write_u16(s.group_tiles_x);
+            w.write_u16(s.group_tiles_y);
+        }
+        return w.finish();
+    }
+
+    Result<GroupMap> parse_grup(std::span<const uint8_t> data, uint32_t expected_sections)
+    {
+        // One 4-byte section per frame: a still has exactly one,
+        // an animation exactly frame_count. The size check runs
+        // first so a lying section count fails before any value
+        // is read; each section's dimensions must be >= 1.
+        // #g1 #fase10
+        if (data.size() != static_cast<size_t>(expected_sections) * 4)
+        {
+            return std::unexpected(Error{ErrorCode::InvalidChunkSize,
+                                         "GRUP payload size does not match section count"});
+        }
+        ByteReader r(data);
+        GroupMap groups;
+        groups.sections.reserve(expected_sections);
+        for (uint32_t i = 0; i < expected_sections; ++i)
+        {
+            GroupSection section;
+            auto gx = r.read_u16();
+            if (!gx)
+                return std::unexpected(gx.error());
+            section.group_tiles_x = *gx;
+            auto gy = r.read_u16();
+            if (!gy)
+                return std::unexpected(gy.error());
+            section.group_tiles_y = *gy;
+            if (section.group_tiles_x == 0 || section.group_tiles_y == 0)
+            {
+                return std::unexpected(Error{ErrorCode::InvalidHeader,
+                                             "GRUP group size must be at least 1x1"});
+            }
+            groups.sections.push_back(section);
+        }
+        return groups;
+    }
+
     std::vector<uint8_t> serialize_tile_header(const TileHeader &tile)
     {
         ByteWriter w;
@@ -690,6 +737,7 @@ namespace wk
         bool got_prov = false;
         bool got_anim = false;
         bool got_refr = false;
+        bool got_grup = false;
 
         while (!r.at_end())
         {
@@ -805,6 +853,13 @@ namespace wk
                 {
                     return std::unexpected(Error{ErrorCode::InvalidChunkType, "duplicate ANIM chunk"});
                 }
+                // Order is ANIM, REFR, GRUP: a GRUP chunk seen
+                // before ANIM is misplaced (its section count was
+                // read as a still's single section).
+                if (got_grup)
+                {
+                    return std::unexpected(Error{ErrorCode::InvalidChunkType, "GRUP must follow ANIM chunk"});
+                }
                 auto anim = parse_anim(chunk->payload);
                 if (!anim)
                     return std::unexpected(anim.error());
@@ -830,11 +885,40 @@ namespace wk
                 {
                     return std::unexpected(Error{ErrorCode::InvalidChunkType, "duplicate REFR chunk"});
                 }
+                // Order is ANIM, REFR, GRUP: a REFR chunk seen
+                // after GRUP is misplaced.
+                if (got_grup)
+                {
+                    return std::unexpected(Error{ErrorCode::InvalidChunkType, "REFR must precede GRUP chunk"});
+                }
                 auto refr = parse_refr(chunk->payload, file.animation->frame_count);
                 if (!refr)
                     return std::unexpected(refr.error());
                 file.refr = std::move(*refr);
                 got_refr = true;
+                continue;
+            }
+            if (chunk->is_type(CHUNK_GRUP))
+            {
+                // GRUP (SPEC Section 11) is a required singleton
+                // chunk: after REFR (when present) and before the
+                // first TILE. An old decoder rejects it as an
+                // unknown required chunk; a still image has one
+                // section, an animation one section per frame.
+                if (saw_tiles)
+                {
+                    return std::unexpected(Error{ErrorCode::InvalidChunkType, "GRUP must precede TILE chunks"});
+                }
+                if (got_grup)
+                {
+                    return std::unexpected(Error{ErrorCode::InvalidChunkType, "duplicate GRUP chunk"});
+                }
+                const uint32_t sections = got_anim ? file.animation->frame_count : 1;
+                auto groups = parse_grup(chunk->payload, sections);
+                if (!groups)
+                    return std::unexpected(groups.error());
+                file.groups = std::move(*groups);
+                got_grup = true;
                 continue;
             }
             if (chunk->is_type(CHUNK_TILE))
@@ -905,6 +989,11 @@ namespace wk
             return std::unexpected(Error{ErrorCode::InvalidHeader,
                                          "FHDR HAS_INTERFRAME_REF flag does not match REFR chunk presence"});
         }
+        if (file.header.has_groups() != got_grup)
+        {
+            return std::unexpected(Error{ErrorCode::InvalidHeader,
+                                         "FHDR HAS_GROUPS flag does not match GRUP chunk presence"});
+        }
 
         if (file.animation)
         {
@@ -962,6 +1051,12 @@ namespace wk
         {
             auto refr_payload = serialize_refr(*file.refr);
             write_chunk(w, CHUNK_REFR, 0, refr_payload);
+        }
+
+        if (file.groups)
+        {
+            auto grup_payload = serialize_grup(*file.groups);
+            write_chunk(w, CHUNK_GRUP, 0, grup_payload);
         }
 
         for (const auto &tile : file.tile_chunks)

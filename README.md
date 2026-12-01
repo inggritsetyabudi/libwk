@@ -391,7 +391,7 @@ Headers: `include/wk/wk.hpp`, `include/wk/wkmeta.hpp`.
 
 Main entry points: `wk::encode(...)`, `wk::encode_with_stats(...)`,
 `wk::decode(...)`, `wk::get_info(...)`, `wk::version()` (currently
-`"0.2.13"`). `EncoderConfig` carries quality, lossless, subsampling, tile
+`"0.2.14"`). `EncoderConfig` carries quality, lossless, subsampling, tile
 size, `use_control_field`, `use_cclm`, and the adaptive-chroma thresholds.
 
 ### C API
