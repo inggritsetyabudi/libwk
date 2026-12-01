@@ -19,6 +19,7 @@
 #include "../src/core/container.h"
 #include "../src/core/image_io.h"
 #include "../src/core/metrics.h"
+#include <array>
 #include <charconv>
 #include <filesystem>
 #include <fstream>
@@ -81,6 +82,7 @@ void print_usage() {
         << "Options:\n"
         << "  --info               Print image info only\n"
         << "  --frame N            Decode frame N of an animated file (default: frame 0)\n"
+        << "  --crop x,y,w,h       Decode only the given rect (ROI, Fase 10 G0)\n"
         << "  --export-meta FILE   Export WKMETA as JSON\n"
         << "  --metrics FILE       Decode, then report PSNR/SSIM vs FILE (reference image)\n"
         << "  -v, --verbose        Show debug logs (per-step detail)\n"
@@ -99,6 +101,7 @@ int main(int argc, char* argv[]) {
     std::string metadata_path;
     std::string metrics_path;
     std::optional<uint32_t> frame_index;
+    std::optional<std::array<uint32_t, 4>> crop_rect;
     bool info_only = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -118,6 +121,37 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
             frame_index = parsed;
+        } else if (arg == "--crop") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --crop requires x,y,w,h\n";
+                return 1;
+            }
+            const std::string value = argv[++i];
+            std::array<uint32_t, 4> rect{};
+            size_t pos = 0;
+            for (size_t k = 0; k < 4; ++k) {
+                const size_t comma = value.find(',', pos);
+                const std::string part = value.substr(
+                    pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                uint32_t parsed = 0;
+                const auto res =
+                    std::from_chars(part.data(), part.data() + part.size(), parsed);
+                if (res.ec != std::errc() || res.ptr != part.data() + part.size()) {
+                    std::cerr << "Error: --crop requires x,y,w,h as non-negative integers, got '"
+                              << value << "'\n";
+                    return 1;
+                }
+                rect[k] = parsed;
+                if (comma == std::string::npos) {
+                    if (k != 3) {
+                        std::cerr << "Error: --crop requires x,y,w,h, got '" << value << "'\n";
+                        return 1;
+                    }
+                    break;
+                }
+                pos = comma + 1;
+            }
+            crop_rect = rect;
         } else if (arg == "--export-meta") {
             if (i + 1 >= argc) {
                 std::cerr << "Error: --export-meta requires a file path\n";
@@ -220,8 +254,14 @@ int main(int argc, char* argv[]) {
         wk::tool::log_info("animated file with " + std::to_string(info->frame_count) +
                            " frames; decoded frame 0 (use --frame N for another frame)");
     }
-    auto image = frame_index.has_value() ? wk::decode_frame(*input_bytes, *frame_index)
-                                         : wk::decode(*input_bytes);
+    wk::Result<wk::Image> image = crop_rect.has_value()
+                                      ? wk::decode_roi(*input_bytes, (*crop_rect)[0],
+                                                       (*crop_rect)[1], (*crop_rect)[2],
+                                                       (*crop_rect)[3],
+                                                       frame_index.value_or(0))
+                                      : (frame_index.has_value()
+                                             ? wk::decode_frame(*input_bytes, *frame_index)
+                                             : wk::decode(*input_bytes));
     if (!image) {
         wk::tool::log_error("decode failed: " + image.error().message);
         return 1;
@@ -235,7 +275,13 @@ int main(int argc, char* argv[]) {
 
     wk::tool::log_ok("decoded " + input_path + " -> " + output_path + " (" +
                      std::to_string(image->width()) + "x" + std::to_string(image->height()) + ")" +
-                     (frame_index.has_value() ? " frame " + std::to_string(*frame_index) : ""));
+                     (frame_index.has_value() ? " frame " + std::to_string(*frame_index) : "") +
+                     (crop_rect.has_value()
+                          ? " crop " + std::to_string((*crop_rect)[0]) + "," +
+                                std::to_string((*crop_rect)[1]) + "," +
+                                std::to_string((*crop_rect)[2]) + "," +
+                                std::to_string((*crop_rect)[3])
+                          : ""));
 
     if (!metrics_path.empty()) {
         // Decode + metrics in one run: a bad decode is visible at once.
