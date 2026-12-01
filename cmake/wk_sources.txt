@@ -27,6 +27,7 @@ src/core/dct.cpp
 src/core/decoder.cpp
 src/core/encoder.cpp
 src/core/exif_import.cpp
+src/core/group_decode.cpp
 src/core/image_io.cpp
 src/core/jxl_decode.cpp
 src/core/lossless.cpp

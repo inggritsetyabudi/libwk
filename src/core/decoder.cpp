@@ -179,6 +179,13 @@ void fill_image(Image& image, BgRgba bg) {
                 static_cast<size_t>(image.width()) * image.height(), image, bg);
 }
 
+// Public wrapper for the ROI decoder (group_decode.cpp): fills a rect
+// with the animation background colour (0xRRGGBBAA).
+void fill_background_rect(Image& image, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                          uint32_t background_rgba) {
+    fill_rect(image, x, y, w, h, split_background_rgba(background_rgba));
+}
+
 // Reads one channel sample (0..maxv) from a pixel; alpha defaults to
 // opaque when the image has none.
 [[nodiscard]] uint32_t read_sample(const uint8_t* p, const Image& image, size_t channel) {

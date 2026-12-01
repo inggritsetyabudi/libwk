@@ -358,6 +358,83 @@ namespace wk
     [[nodiscard]] Result<Image> decode_frame(std::span<const uint8_t> data, uint32_t frame_index,
                                              const DecoderConfig &config = {});
 
+    // Fase 10 Slice 1 (G0): a group IS one tile — no format change, no
+    // new chunk, no new FHDR bit, 0 B overhead. A group is the formal
+    // unit of independent decode: one tile, decoded standalone. The
+    // contract, in code and tested: a group's pixels depend only on
+    // that tile's payload (legacy-420 files fall back to a full decode
+    // + crop instead, since the image-wide chroma upsample clamps to
+    // the region and no tile halo can make their ROI pixel-identical),
+    // so a corrupt or missing group never affects another group, and a
+    // group decodes pixel-identical to the same region of the full
+    // decode. Groups do NOT create
+    // parallelism — tile size does (SPEC-adjacent design doc
+    // tools/fase10_slice1_design_2026-11-29.md, Section 3.1).
+    // #gc1 #fase10
+    struct GroupInfo {
+        uint32_t group_index = 0;  // raster index over the frame's tile grid
+        uint32_t tile_x = 0;
+        uint32_t tile_y = 0;
+        uint32_t x = 0;  // pixel rect of the tile, edge-clipped to the frame
+        uint32_t y = 0;
+        uint32_t w = 0;
+        uint32_t h = 0;
+        uint64_t tile_bytes = 0;  // TILE chunk payload bytes (excl. 9 B header)
+    };
+
+    // ROI decode diagnostics: which tiles were actually decoded.
+    // tiles_decoded counts every tile decoded.
+    // halo_tiles is always 0 (the halo path was removed with the
+    // fallback); the field is kept so existing callers keep compiling.
+    // full_decode_fallback is true when the ROI was produced by a
+    // full decode + crop instead of the tile path: legacy-420 files
+    // (no V11/V12 tile, image-wide 420 subsampling) take this path,
+    // because the image-wide chroma upsample clamps to the region and
+    // no tile halo can make their ROI pixel-identical. On that path
+    // tiles_decoded counts every tile in the file (stills) or in
+    // frames 0..frame_index (animations), and halo_tiles is 0.
+    struct RoiStats {
+        uint32_t tiles_decoded = 0;
+        uint32_t halo_tiles = 0;
+        uint64_t tile_bytes_decoded = 0;
+        bool full_decode_fallback = false;
+    };
+
+    // Lists the groups of frame frame_index (0 for stills) in raster
+    // order. A still image has one frame; an animated frame's groups
+    // are its rect grid. Out-of-range frame -> InvalidParameter.
+    [[nodiscard]] Result<std::vector<GroupInfo>> list_groups(std::span<const uint8_t> data,
+                                                             uint32_t frame_index = 0);
+
+    // Decodes one group standalone: the tile's pixels, edge-clipped
+    // to the frame. Pixel-identical to the same region of the full
+    // decode (decode() / decode_frame()). For a frame that reuses a
+    // tile by reference (REFR), the group resolves against the canvas
+    // before that frame. Out-of-range group or frame -> InvalidParameter.
+    [[nodiscard]] Result<Image> decode_group(std::span<const uint8_t> data, uint32_t group_index,
+                                             uint32_t frame_index = 0);
+
+    // Decodes a region of interest: the composited frame frame_index
+    // (0 for stills) cropped to the canvas rect (x, y, w, h). Only the
+    // tiles intersecting the rect are decoded — except legacy-420
+    // files, which are decoded whole and cropped (a full decode +
+    // crop), because the image-wide chroma upsample clamps to the
+    // region and no tile halo can make their ROI pixel-identical
+    // (design doc Section 2.5). Pixel-identical to cropping
+    // decode() / decode_frame() to the same rect. A lossless
+    // whole-frame tile (palette / pre-0.2.8) holds the entire frame in
+    // one tile, so its ROI is a full decode + crop (documented, no
+    // saving). The rect is clamped to the canvas; an empty
+    // intersection or a zero-sized rect -> InvalidParameter.
+    [[nodiscard]] Result<Image> decode_roi(std::span<const uint8_t> data, uint32_t x, uint32_t y,
+                                           uint32_t w, uint32_t h, uint32_t frame_index = 0);
+
+    // Like decode_roi(), but also fills `stats` with the tiles
+    // actually decoded (see RoiStats).
+    [[nodiscard]] Result<Image> decode_roi_with_stats(std::span<const uint8_t> data, uint32_t x,
+                                                      uint32_t y, uint32_t w, uint32_t h,
+                                                      RoiStats& stats, uint32_t frame_index = 0);
+
     // Animation timing (SPEC Section 4): the per-frame delay_ms list,
     // the loop_count (0 = infinite) and the background_rgba the viewer
     // needs for playback. A still image has no ANIM chunk, so this
