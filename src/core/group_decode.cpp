@@ -137,8 +137,12 @@ Result<bool> tiles_need_halo(const WkFile& file, const std::vector<size_t>& chun
         auto view = tile_payload_view(file.tile_chunks[i], header);
         if (!view) return std::unexpected(view.error());
         const auto tag = peek_lossy_layout_tag(*view);
+        // #haar: V14/V15 are V12/V13 with the Haar transform; a tile
+        // carrying either one has its subsampling in the header flag,
+        // so no halo is ever needed for it.
         if (tag && (*tag == kLossyTileLayoutTagV11 || *tag == kLossyTileLayoutTagV12 ||
-                    *tag == kLossyTileLayoutTagV13)) {
+                    *tag == kLossyTileLayoutTagV13 || *tag == kLossyTileLayoutTagV14 ||
+                    *tag == kLossyTileLayoutTagV15)) {
             return false;
         }
     }

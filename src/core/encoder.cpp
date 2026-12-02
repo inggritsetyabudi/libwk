@@ -16,6 +16,7 @@
 #include "adaptive_chroma.h"
 #include "container.h"
 #include "control_field.h"
+#include "textui_detect.h"
 #include "colorspace.h"
 #include "decoder_internal.h"
 #include "lossless.h"
@@ -431,19 +432,46 @@ static Result<FrameTiles> encode_image_tiles(
                             tile_cr = cr_plane_420.data();
                         }
                     }
-                    return encode_lossy_tile(
-                        y_plane.data(), tile_cb, tile_cr,
-                        classify_cb_plane, classify_cr_plane,
-                        alpha_plane.empty() ? nullptr : alpha_plane.data(),
-                        width, height, tx, ty, tile_size,
-                        config.quality, bit_depth,
-                        source_has_alpha,
-                        tile_subsampling,
-                        config.use_control_field,
-                        config.use_cclm,
-                        use_adaptive_chroma,
-                        tile_stats_ptr,
-                        skin_drop_mask.empty() ? nullptr : skin_drop_mask.data());
+                    auto encode_tile = [&](bool use_haar, TileStats* tile_stats) {
+                        return encode_lossy_tile(
+                            y_plane.data(), tile_cb, tile_cr,
+                            classify_cb_plane, classify_cr_plane,
+                            alpha_plane.empty() ? nullptr : alpha_plane.data(),
+                            width, height, tx, ty, tile_size,
+                            config.quality, bit_depth,
+                            source_has_alpha,
+                            tile_subsampling,
+                            config.use_control_field,
+                            config.use_cclm,
+                            use_adaptive_chroma,
+                            tile_stats,
+                            skin_drop_mask.empty() ? nullptr : skin_drop_mask.data(),
+                            use_haar);
+                    };
+                    auto dct_result = encode_tile(false, tile_stats_ptr);
+                    if (!dct_result) return dct_result;
+                    // #haar: a TextUI tile at 8-bit is also encoded
+                    // with the Haar transform and the smaller whole
+                    // tile wins (winning-only, like the V12/V13
+                    // promotion inside encode_lossy_tile). Photos
+                    // never reach here: the I90 fraction of a photo
+                    // tile is ~0, so their bytes are untouched.
+                    const uint32_t haar_x0 = tx * tile_size;
+                    const uint32_t haar_y0 = ty * tile_size;
+                    const uint32_t haar_tw = std::min(tile_size, width - haar_x0);
+                    const uint32_t haar_th = std::min(tile_size, height - haar_y0);
+                    if (bit_depth == 8 &&
+                        tile_is_textui(y_plane.data(), classify_cb_plane, classify_cr_plane,
+                                       width, height, haar_x0, haar_y0, haar_tw, haar_th)) {
+                        TileStats haar_stats{};
+                        TileStats* haar_stats_ptr = (stats != nullptr) ? &haar_stats : nullptr;
+                        auto haar_result = encode_tile(true, haar_stats_ptr);
+                        if (!haar_result) return haar_result;
+                        if (haar_result->compressed.size() < dct_result->compressed.size()) {
+                            return haar_result;
+                        }
+                    }
+                    return dct_result;
                 });
                 futures.push_back(std::move(future));
             }
@@ -468,7 +496,8 @@ static Result<FrameTiles> encode_image_tiles(
             th.tile_y = static_cast<uint16_t>(result->tile_y + tile_y0);
             th.layer_flags = static_cast<uint8_t>(
                 TILE_HAS_BASE | (source_has_alpha ? TILE_HAS_ALPHA : 0) |
-                (((result->is_v11 || result->is_v12 || result->is_v13) &&
+                (((result->is_v11 || result->is_v12 || result->is_v13 || result->is_v14 ||
+                   result->is_v15) &&
                   result->subsampling == ChromaSubsampling::YUV420)
                      ? TILE_CHROMA_420
                      : 0));

@@ -34,6 +34,12 @@ constexpr uint32_t kLossyTileLayoutTagV12 = 0x3c4d4843u;
 // #tilt: V13 is V12 plus prefix-energy tilted magnitude tables
 // (SPEC v0.2.13); layout and all other streams are V12-identical.
 constexpr uint32_t kLossyTileLayoutTagV13 = 0x3d4d4843u;
+// #haar: V14 is V12 with every block's DCT replaced by the Haar
+// wavelet; V15 is V13 with the same replacement (Haar + tilt).
+// Written only for TextUI tiles at 8-bit, only when the whole tile is
+// strictly smaller (SPEC v0.2.15).
+constexpr uint32_t kLossyTileLayoutTagV14 = 0x3e4d4843u;
+constexpr uint32_t kLossyTileLayoutTagV15 = 0x3f4d4843u;
 
 constexpr uint8_t kLossyTileSyntaxFlagAdaptiveSpanStreams = 1u << 0;
 constexpr uint8_t kLossyTileSyntaxFlagPlaneCoeffExtents = 1u << 1;

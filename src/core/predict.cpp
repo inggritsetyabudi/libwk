@@ -359,7 +359,8 @@ namespace wk
                               float lambda, int16_t max_val,
                               const QuantTable &quant, uint8_t bit_depth,
                               float quant_scale,
-                              const TrueCostModel *cost_model)
+                              const TrueCostModel *cost_model,
+                              bool use_haar)
     {
         RdResult best{PredMode::DC, std::numeric_limits<float>::max()};
 
@@ -387,13 +388,13 @@ namespace wk
             {
                 dct_coeffs[i] = static_cast<float>(residual[i]);
             }
-            dct_2d_forward(dct_coeffs);
+            transform_2d_forward(dct_coeffs, use_haar);
             DctBlockI16 quantized;
             quant.quantize_scaled(dct_coeffs, quantized, quant_scale);
             clamp_quantized_to_stream_range(quantized, bit_depth);
             DctBlock recon_dct;
             quant.dequantize_scaled(quantized, recon_dct, quant_scale);
-            dct_2d_inverse(recon_dct);
+            transform_2d_inverse(recon_dct, use_haar);
 
             for (int i = 0; i < 64; ++i)
             {
