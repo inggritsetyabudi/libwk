@@ -411,7 +411,11 @@ TEST(GroupRoiTest, RoiSkipsNonIntersectingTiles) {
 // CCLM/adaptive off: on the new main the merged-rANS V12 tag wins on
 // every 256 px tile, so a YUV420 encode alone is NOT legacy (measured:
 // all tiles V12). With 64 px tiles, packed modes/spans win and the
-// tiles take pre-V11 layouts (V7/V6 measured on horizon).
+// tiles take pre-V11 layouts (V7/V6 measured on horizon). The image
+// must be smooth: the 4 px checker in make_photo_like is I90-dense
+// (every 8x8 block fires max_grad >= 150), so since the Haar slice
+// (#haar) it encodes as V14 — per-tile 420 signalling, no fallback —
+// and the legacy premise collapses. make_sine_like stays DCT.
 TEST(GroupRoiTest, RoiLegacy420Fallback) {
     EncoderConfig config;
     config.quality = 75.0f;
@@ -419,7 +423,7 @@ TEST(GroupRoiTest, RoiLegacy420Fallback) {
     config.subsampling = Subsampling::YUV420;  // image-wide 420: legacy layout
     config.use_cclm = false;
     config.adaptive_chroma_subsampling = false;
-    auto encoded = encode(make_photo_like(512, 384), config);
+    auto encoded = encode(make_sine_like(512, 384), config);
     ASSERT_TRUE(encoded.has_value()) << encoded.error().message;
     auto full = decode(*encoded);
     ASSERT_TRUE(full.has_value()) << full.error().message;
@@ -440,11 +444,11 @@ TEST(GroupRoiTest, RoiLegacy420Fallback) {
     uint64_t total = 0;
     for (const auto& g : *groups) total += g.tile_bytes;
     EXPECT_EQ(stats.tile_bytes_decoded, total);
-    // The same image as V12 takes the tile path: no fallback, no halo.
+    // The same image as V12/V13 takes the tile path: no fallback, no halo.
     EncoderConfig config_v12;
     config_v12.quality = 75.0f;
     config_v12.tile_size_log2 = 8;
-    auto encoded_v12 = encode(make_photo_like(512, 384), config_v12);
+    auto encoded_v12 = encode(make_sine_like(512, 384), config_v12);
     ASSERT_TRUE(encoded_v12.has_value()) << encoded_v12.error().message;
     RoiStats stats_v12;
     auto roi_v12 = decode_roi_with_stats(*encoded_v12, 128, 100, 100, 75, stats_v12);
@@ -497,7 +501,7 @@ TEST(GroupRoiTest, RoiLegacy420TileOnlyDiffers) {
     config.subsampling = Subsampling::YUV420;
     config.use_cclm = false;
     config.adaptive_chroma_subsampling = false;
-    auto encoded = encode(make_photo_like(512, 384), config);
+    auto encoded = encode(make_sine_like(512, 384), config);
     ASSERT_TRUE(encoded.has_value()) << encoded.error().message;
     auto full = decode(*encoded);
     ASSERT_TRUE(full.has_value()) << full.error().message;
@@ -715,7 +719,7 @@ TEST(GroupRoiTest, RoiAnimationAlphaBlend) {
 // pixel-identity). Frame 1 is the vertical flip of frame 0, so its
 // tiles are owned, not references.
 TEST(GroupRoiTest, RoiAnimationLegacy420Fallback) {
-    const Image photo = make_photo_like(128, 128);
+    const Image photo = make_sine_like(128, 128);
     Image flipped(128, 128, BitDepth::Bits8, false);
     for (uint32_t y = 0; y < 128; ++y) {
         std::memcpy(flipped.row(y), photo.row(127 - y), 128 * 3);

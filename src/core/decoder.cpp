@@ -394,6 +394,8 @@ Result<Image> decode_lossy_region(const WkFile& file, size_t tile_begin, size_t 
     // tables, so it takes the mixed path exactly like V12: without
     // it a V13-420 tile would be composited with the global
     // subsampling and corrupt the chroma planes.
+    // #haar: V14/V15 are V12/V13 with the Haar transform, so they
+    // take the mixed path exactly like V12/V13.
     bool has_v11_tile = false;
     for (size_t i = tile_begin; i < tile_end; ++i) {
         TileHeader tile_header;
@@ -401,7 +403,9 @@ Result<Image> decode_lossy_region(const WkFile& file, size_t tile_begin, size_t 
         if (!tile_data) return std::unexpected(tile_data.error());
         if (peek_lossy_layout_tag(*tile_data) == kLossyTileLayoutTagV11 ||
             peek_lossy_layout_tag(*tile_data) == kLossyTileLayoutTagV12 ||
-            peek_lossy_layout_tag(*tile_data) == kLossyTileLayoutTagV13) {
+            peek_lossy_layout_tag(*tile_data) == kLossyTileLayoutTagV13 ||
+            peek_lossy_layout_tag(*tile_data) == kLossyTileLayoutTagV14 ||
+            peek_lossy_layout_tag(*tile_data) == kLossyTileLayoutTagV15) {
             has_v11_tile = true;
             break;
         }

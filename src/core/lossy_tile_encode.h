@@ -33,6 +33,8 @@ struct TileEncodeResult {
     bool is_v11 = false;  // written with the V11 layout tag (see below)
     bool is_v12 = false;  // written with the V12 layout tag (merged rANS streams)
     bool is_v13 = false;  // written with the V13 layout tag (tilted tables)
+    bool is_v14 = false;  // written with the V14 layout tag (Haar, no tilt)
+    bool is_v15 = false;  // written with the V15 layout tag (Haar + tilt)
 };
 
 Result<TileEncodeResult> encode_lossy_tile(
@@ -54,6 +56,11 @@ Result<TileEncodeResult> encode_lossy_tile(
     // Frame-indexed skin drop mask from skin_false_positive_mask
     // (nullptr = no drops, the SKIN_A behaviour). Indexed by the
     // block's position in the whole frame, not in this tile.
-    const uint8_t* skin_drop_mask = nullptr);
+    const uint8_t* skin_drop_mask = nullptr,
+    // #haar: when true every block of this tile is transformed with
+    // the Haar wavelet instead of DCT (RDO included), and the tile
+    // is written with the V14 (no tilt) or V15 (tilt) layout tag —
+    // always merged rANS streams, never a lower layout.
+    bool use_haar = false);
 
 }  // namespace wk

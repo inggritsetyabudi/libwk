@@ -42,6 +42,7 @@ src/core/parametric_table.cpp
 src/core/predict.cpp
 src/core/rans.cpp
 src/core/superblock_quant.cpp
+src/core/textui_detect.cpp
 src/core/tile_util.cpp
 src/core/tilt.cpp
 src/core/true_cost_model.cpp

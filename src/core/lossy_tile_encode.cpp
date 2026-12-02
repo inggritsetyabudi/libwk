@@ -372,7 +372,12 @@ Result<TileEncodeResult> encode_lossy_tile(
     bool use_cclm,
     bool adaptive_chroma_subsampling,
     TileStats* stats,
-    const uint8_t* skin_drop_mask) {
+    const uint8_t* skin_drop_mask,
+    // #haar: when true every block of this tile is transformed with
+    // the Haar wavelet instead of DCT (RDO included), and the tile
+    // is written with the V14 (no tilt) or V15 (tilt) layout tag —
+    // always merged rANS streams, never a lower layout.
+    bool use_haar) {
 
     if (has_alpha && alpha_plane == nullptr) {
         return std::unexpected(Error{ErrorCode::InvalidParameter, "alpha plane missing"});
@@ -622,7 +627,8 @@ Result<TileEncodeResult> encode_lossy_tile(
                                         has_above ? above : nullptr,
                                         has_left ? left : nullptr,
                                         above_left, lambda, max_val,
-                                        quant_y, bit_depth, block_scale, y_model);
+                                        quant_y, bit_depth, block_scale, y_model,
+                                        use_haar);
 
             int16_t pred[64];
             predict_8x8(rd.mode, has_above ? above : nullptr,
@@ -637,7 +643,7 @@ Result<TileEncodeResult> encode_lossy_tile(
             for (int i = 0; i < 64; ++i) {
                 dct_coeffs[i] = static_cast<float>(residual_block[i]);
             }
-            dct_2d_forward(dct_coeffs);
+            transform_2d_forward(dct_coeffs, use_haar);
 
             auto& bd = y_blocks[by * blocks_x + bx];
             bd.mode = rd.mode;
@@ -647,7 +653,7 @@ Result<TileEncodeResult> encode_lossy_tile(
 
             DctBlock recon_dct;
             quant_y.dequantize_scaled(bd.quantized, recon_dct, block_scale);
-            dct_2d_inverse(recon_dct);
+            transform_2d_inverse(recon_dct, use_haar);
 
             for (int r = 0; r < 8; ++r) {
                 for (int c = 0; c < 8; ++c) {
@@ -723,13 +729,13 @@ Result<TileEncodeResult> encode_lossy_tile(
             for (int i = 0; i < 64; ++i) {
                 dct_coeffs[i] = static_cast<float>(residual[i]);
             }
-            dct_2d_forward(dct_coeffs);
+            transform_2d_forward(dct_coeffs, use_haar);
             DctBlockI16 quantized;
             quant_c.quantize_scaled(dct_coeffs, quantized, quant_scale);
             clamp_quantized_to_stream_range(quantized, bit_depth);
             DctBlock recon_dct;
             quant_c.dequantize_scaled(quantized, recon_dct, quant_scale);
-            dct_2d_inverse(recon_dct);
+            transform_2d_inverse(recon_dct, use_haar);
             for (int i = 0; i < 64; ++i) {
                 const int value = static_cast<int>(std::lround(recon_dct[i])) + prediction[i];
                 reconstructed[i] = static_cast<int16_t>(std::clamp(value, 0, static_cast<int>(max_val)));
@@ -814,7 +820,7 @@ Result<TileEncodeResult> encode_lossy_tile(
         for (int i = 0; i < 64; ++i) {
             dct_coeffs[i] = static_cast<float>(residual_block[i]);
         }
-        dct_2d_forward(dct_coeffs);
+        transform_2d_forward(dct_coeffs, use_haar);
         // quant_scale is the EFFECTIVE scale (per-block or superblock);
         // block_data.quant_scale_index stores only the per-block part
         // for the V7/V8 stream, so it is not read here.
@@ -823,7 +829,7 @@ Result<TileEncodeResult> encode_lossy_tile(
 
         DctBlock recon_dct;
         quant_c.dequantize_scaled(block_data.quantized, recon_dct, quant_scale);
-        dct_2d_inverse(recon_dct);
+        transform_2d_inverse(recon_dct, use_haar);
 
         for (int r = 0; r < 8; ++r) {
             for (int c = 0; c < 8; ++c) {
@@ -1100,7 +1106,8 @@ Result<TileEncodeResult> encode_lossy_tile(
                                             has_above ? above : nullptr,
                                             has_left ? left : nullptr,
                                             above_left, lambda, max_val,
-                                            quant_a, bit_depth);
+                                            quant_a, bit_depth, 1.0f, nullptr,
+                                            use_haar);
 
                 int16_t pred[64];
                 predict_8x8(rd.mode, has_above ? above : nullptr,
@@ -1115,7 +1122,7 @@ Result<TileEncodeResult> encode_lossy_tile(
                 for (int i = 0; i < 64; ++i) {
                     dct_coeffs[i] = static_cast<float>(residual_block[i]);
                 }
-                dct_2d_forward(dct_coeffs);
+                transform_2d_forward(dct_coeffs, use_haar);
 
                 auto& bd = a_blocks[by * blocks_x + bx];
                 bd.mode = rd.mode;
@@ -1124,7 +1131,7 @@ Result<TileEncodeResult> encode_lossy_tile(
 
                 DctBlock recon_dct;
                 quant_a.dequantize(bd.quantized, recon_dct);
-                dct_2d_inverse(recon_dct);
+                transform_2d_inverse(recon_dct, use_haar);
 
                 for (int r = 0; r < 8; ++r) {
                     for (int c = 0; c < 8; ++c) {
@@ -1731,9 +1738,11 @@ Result<TileEncodeResult> encode_lossy_tile(
     // V10 (CCLM) likewise implies rANS, because the mode alphabet
     // grows to 15 (mode 14 = CCLM) and the rANS stream carries it.
     // V11 likewise implies rANS, because it is V10 plus the header
-    // subsampling flag.
+    // subsampling flag. #haar: V14/V15 likewise imply rANS, because
+    // they are V12/V13 with the Haar transform and carry the same
+    // merged coefficient streams.
     const bool use_rans_modes_spans =
-        use_v9_superblock_map || uses_cclm || write_v11 ||
+        use_v9_superblock_map || uses_cclm || write_v11 || use_haar ||
         rans_mode_span_bytes < packed_mode_bytes + current_span_bytes;
 
     uint8_t syntax_flags = 0;
@@ -1876,8 +1885,13 @@ Result<TileEncodeResult> encode_lossy_tile(
             static_cast<int64_t>(final_y_payload.size() + current_chroma_coeff_payload_bytes +
                                  (has_alpha ? final_alpha_payload.size() : 0u) +
                                  (flags_present ? 1u : 0u));
+        // #haar: a Haar tile has no unmerged layout (V14/V15 are the
+        // only Haar tags, both merged), so the merged rung is forced
+        // regardless of the unmerged comparison; the file-level
+        // winning-only choice against the DCT tile still guards the
+        // total (see encoder.cpp).
         use_merged_rans_streams =
-            use_rans_modes_spans && merged_total < current_total;
+            use_rans_modes_spans && (use_haar || merged_total < current_total);
 
         // #tilt: V13 — same promotion accounting as V12, but the Y
         // and chroma payloads use prefix-energy tilted tables
@@ -1972,8 +1986,12 @@ Result<TileEncodeResult> encode_lossy_tile(
         // + superblock map + rANS modes and spans), plus each
         // coefficient payload carries one merged rANS stream instead
         // of one per coefficient position.
-        tile_writer.write_u32(use_tilted_tables ? kLossyTileLayoutTagV13
-                                                : kLossyTileLayoutTagV12);
+        // #haar: V15 is V13 with the Haar transform, V14 is V12
+        // with it (SPEC v0.2.15).
+        tile_writer.write_u32(use_haar ? (use_tilted_tables ? kLossyTileLayoutTagV15
+                                                            : kLossyTileLayoutTagV14)
+                                       : (use_tilted_tables ? kLossyTileLayoutTagV13
+                                                            : kLossyTileLayoutTagV12));
         tile_writer.write_u8(syntax_flags);
         layout_bytes = block_dims_bytes + mark_bytes();
         write_quant_scale_stream(tile_writer, y_blocks);
@@ -2128,9 +2146,11 @@ Result<TileEncodeResult> encode_lossy_tile(
     result.tile_x = static_cast<uint16_t>(tile_x);
     result.tile_y = static_cast<uint16_t>(tile_y);
     result.subsampling = subsampling;
-    result.is_v11 = write_v11;
-    result.is_v12 = use_merged_rans_streams && !use_tilted_tables;
-    result.is_v13 = use_tilted_tables;
+    result.is_v11 = write_v11 && !use_haar;
+    result.is_v12 = use_merged_rans_streams && !use_tilted_tables && !use_haar;
+    result.is_v13 = use_tilted_tables && !use_haar;
+    result.is_v14 = use_haar && use_merged_rans_streams && !use_tilted_tables;
+    result.is_v15 = use_haar && use_tilted_tables;
     result.compressed = tile_writer.finish();
     result.quality_score = score;
     if (stats != nullptr) {

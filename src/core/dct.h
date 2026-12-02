@@ -57,6 +57,21 @@ void dct_1d_inverse(float* data);
 
 void dct_2d_inverse(DctBlock& block);
 
+// #haar: Haar wavelet 8x8 orthonormal basis (rows: DC, half-difference,
+// quarter-differences, pair-differences). Verified orthonormal
+// (max|H*H^T-I| ~ 3e-9); the first Haar kernel tried in the probe was
+// NOT orthonormal (0.707) and produced fake -37%..-62% wins — never
+// trust a Haar number without this check (see haar_test.cpp).
+void haar_1d_forward(float* data);
+void haar_1d_inverse(float* data);
+void haar_2d_forward(DctBlock& block);
+void haar_2d_inverse(DctBlock& block);
+
+// Dispatch: Haar when use_haar, DCT otherwise. RDO and encode/decode
+// must use the same transform for the same block (see predict.cpp).
+void transform_2d_forward(DctBlock& block, bool use_haar);
+void transform_2d_inverse(DctBlock& block, bool use_haar);
+
 
 void dct_inverse_to_pixels(const DctBlock& block, int16_t* pixels,
                             int stride, int16_t max_val);

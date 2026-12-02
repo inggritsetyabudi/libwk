@@ -84,8 +84,14 @@ Result<TileDecodeResult> decode_lossy_tile(std::span<const uint8_t> tile_data,
     const bool is_v9 = *layout_tag == kLossyTileLayoutTagV9;
     const bool is_v10 = *layout_tag == kLossyTileLayoutTagV10;
     const bool is_v11 = *layout_tag == kLossyTileLayoutTagV11;
-    const bool is_v13 = *layout_tag == kLossyTileLayoutTagV13;
-    const bool is_v12 = *layout_tag == kLossyTileLayoutTagV12 || is_v13;
+    // #haar: V14 is V12 with the Haar transform, V15 is V13 with it
+    // (SPEC v0.2.15); both take every V12/V13 branch below, and the
+    // inverse transform is dispatched on is_haar.
+    const bool is_v14 = *layout_tag == kLossyTileLayoutTagV14;
+    const bool is_v15 = *layout_tag == kLossyTileLayoutTagV15;
+    const bool is_haar = is_v14 || is_v15;
+    const bool is_v13 = *layout_tag == kLossyTileLayoutTagV13 || is_v15;
+    const bool is_v12 = *layout_tag == kLossyTileLayoutTagV12 || is_v13 || is_v14;
     const bool is_v6_family = *layout_tag == kLossyTileLayoutTagV6 || is_v7 || is_v8 || is_v9 || is_v10 || is_v11 || is_v12;
     const bool has_scale_streams = is_v7 || is_v8 || is_v9 || is_v10 || is_v11 || is_v12;
     const bool packed_mode_streams = *layout_tag == kLossyTileLayoutTagV2 ||
@@ -439,7 +445,7 @@ Result<TileDecodeResult> decode_lossy_tile(std::span<const uint8_t> tile_data,
             for (int i = 0; i < 64; ++i) {
                 recon_dct[ZIGZAG_ORDER[i]] = static_cast<float>((*y_coeffs)[block_index][i]) * y_steps[i] * block_scale;
             }
-            dct_2d_inverse(recon_dct);
+            transform_2d_inverse(recon_dct, is_haar);
 
             const uint32_t bx0 = bx * 8;
             const uint32_t by0 = by * 8;
@@ -510,7 +516,7 @@ Result<TileDecodeResult> decode_lossy_tile(std::span<const uint8_t> tile_data,
                 for (int i = 0; i < 64; ++i) {
                     recon_dct[ZIGZAG_ORDER[i]] = static_cast<float>(coeffs[block_index][i]) * c_steps[i] * block_scale;
                 }
-                dct_2d_inverse(recon_dct);
+                transform_2d_inverse(recon_dct, is_haar);
 
                 const uint32_t bx0 = bx * 8;
                 const uint32_t by0 = by * 8;
@@ -658,7 +664,7 @@ Result<TileDecodeResult> decode_lossy_tile(std::span<const uint8_t> tile_data,
                 for (int i = 0; i < 64; ++i) {
                     recon_dct[ZIGZAG_ORDER[i]] = static_cast<float>((*a_coeffs)[block_index][i]) * a_steps[i];
                 }
-                dct_2d_inverse(recon_dct);
+                transform_2d_inverse(recon_dct, is_haar);
 
                 const uint32_t bx0 = bx * 8;
                 const uint32_t by0 = by * 8;

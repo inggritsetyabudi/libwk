@@ -38,6 +38,99 @@ constexpr float alpha(int index) {
     return index == 0 ? 0.35355339059327376220f : 0.5f;
 }
 
+// #haar: Haar wavelet 8x8 orthonormal basis. Rows: DC, half-difference,
+// quarter-differences, pair-differences.
+constexpr float kHaarS = 0.35355339059327376220f;  // 1/sqrt(8)
+constexpr float kHaarR = 0.70710678118654752440f;  // 1/sqrt(2)
+const std::array<std::array<float, 8>, 8> kHaarTable = {{
+    {{kHaarS, kHaarS, kHaarS, kHaarS, kHaarS, kHaarS, kHaarS, kHaarS}},
+    {{kHaarS, kHaarS, kHaarS, kHaarS, -kHaarS, -kHaarS, -kHaarS, -kHaarS}},
+    {{0.5f, 0.5f, -0.5f, -0.5f, 0.0f, 0.0f, 0.0f, 0.0f}},
+    {{0.0f, 0.0f, 0.0f, 0.0f, 0.5f, 0.5f, -0.5f, -0.5f}},
+    {{kHaarR, -kHaarR, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}},
+    {{0.0f, 0.0f, kHaarR, -kHaarR, 0.0f, 0.0f, 0.0f, 0.0f}},
+    {{0.0f, 0.0f, 0.0f, 0.0f, kHaarR, -kHaarR, 0.0f, 0.0f}},
+    {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, kHaarR, -kHaarR}},
+}};
+
+}
+
+void haar_1d_forward(float* data) {
+    float tmp[8];
+    for (int k = 0; k < 8; ++k) {
+        float sum = 0.0f;
+        for (int n = 0; n < 8; ++n) {
+            sum += data[n] * kHaarTable[k][n];
+        }
+        tmp[k] = sum;
+    }
+    for (int i = 0; i < 8; ++i) {
+        data[i] = tmp[i];
+    }
+}
+
+void haar_1d_inverse(float* data) {
+    float tmp[8];
+    for (int n = 0; n < 8; ++n) {
+        float sum = 0.0f;
+        for (int k = 0; k < 8; ++k) {
+            sum += data[k] * kHaarTable[k][n];
+        }
+        tmp[n] = sum;
+    }
+    for (int i = 0; i < 8; ++i) {
+        data[i] = tmp[i];
+    }
+}
+
+void haar_2d_forward(DctBlock& block) {
+    for (int row = 0; row < 8; ++row) {
+        haar_1d_forward(&block[row * 8]);
+    }
+
+    float column[8];
+    for (int col = 0; col < 8; ++col) {
+        for (int row = 0; row < 8; ++row) {
+            column[row] = block[row * 8 + col];
+        }
+        haar_1d_forward(column);
+        for (int row = 0; row < 8; ++row) {
+            block[row * 8 + col] = column[row];
+        }
+    }
+}
+
+void haar_2d_inverse(DctBlock& block) {
+    float column[8];
+    for (int col = 0; col < 8; ++col) {
+        for (int row = 0; row < 8; ++row) {
+            column[row] = block[row * 8 + col];
+        }
+        haar_1d_inverse(column);
+        for (int row = 0; row < 8; ++row) {
+            block[row * 8 + col] = column[row];
+        }
+    }
+
+    for (int row = 0; row < 8; ++row) {
+        haar_1d_inverse(&block[row * 8]);
+    }
+}
+
+void transform_2d_forward(DctBlock& block, bool use_haar) {
+    if (use_haar) {
+        haar_2d_forward(block);
+    } else {
+        dct_2d_forward(block);
+    }
+}
+
+void transform_2d_inverse(DctBlock& block, bool use_haar) {
+    if (use_haar) {
+        haar_2d_inverse(block);
+    } else {
+        dct_2d_inverse(block);
+    }
 }
 
 void dct_1d_forward(float* data) {

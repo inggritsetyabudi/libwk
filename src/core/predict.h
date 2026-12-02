@@ -90,7 +90,11 @@ RdResult select_best_mode(const int16_t* original, const int16_t* above,
                            float lambda, int16_t max_val,
                            const QuantTable& quant, uint8_t bit_depth,
                            float quant_scale = 1.0f,
-                           const TrueCostModel* cost_model = nullptr);
+                           const TrueCostModel* cost_model = nullptr,
+                           // #haar: when true the RDO measures modes
+                           // under the Haar transform, so it agrees with
+                           // the encoder/decoder for Haar tiles.
+                           bool use_haar = false);
 
 float compute_ssd_8x8(const int16_t* a, const int16_t* b);
 
