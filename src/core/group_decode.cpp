@@ -308,8 +308,8 @@ TileGrid frame_grid(const WkFile& file, uint32_t frame_index) {
                            ? file.animation->frames[frame_index + 1].tile_offset
                            : file.tile_chunks.size();
     return TileGrid{hdr.tile_size(), hdr.width, hdr.height,
-                    PixelRect{frame.rect_x, frame.rect_y, frame.rect_x + frame.rect_w,
-                              frame.rect_y + frame.rect_h},
+                    PixelRect{frame.rect_x, frame.rect_y, static_cast<uint32_t>(frame.rect_x + frame.rect_w),
+                              static_cast<uint32_t>(frame.rect_y + frame.rect_h)},
                     begin, end};
 }
 
@@ -442,8 +442,8 @@ Result<Image> decode_roi_frame(const WkFile& file, uint32_t frame_index, const P
     }
 
     // Frame k's own needs over the ROI.
-    const PixelRect frame_rect{target.rect_x, target.rect_y, target.rect_x + target.rect_w,
-                               target.rect_y + target.rect_h};
+    const PixelRect frame_rect{target.rect_x, target.rect_y, static_cast<uint32_t>(target.rect_x + target.rect_w),
+                               static_cast<uint32_t>(target.rect_y + target.rect_h)};
     const PixelRect target_overlap = intersect_rect(rect, frame_rect);
     const TileGrid target_grid = frame_grid(file, frame_index);
     auto target_chunks = grid_chunk_map(file, target_grid);
@@ -494,8 +494,8 @@ Result<Image> decode_roi_frame(const WkFile& file, uint32_t frame_index, const P
     for (const TilePos pos : owned_k) union_tiles.insert(pos);
     for (uint32_t j = frame_index; j-- > 0;) {
         const AnimFrame& frame = anim.frames[j];
-        const PixelRect frame_j_rect{frame.rect_x, frame.rect_y, frame.rect_x + frame.rect_w,
-                                     frame.rect_y + frame.rect_h};
+        const PixelRect frame_j_rect{frame.rect_x, frame.rect_y, static_cast<uint32_t>(frame.rect_x + frame.rect_w),
+                                     static_cast<uint32_t>(frame.rect_y + frame.rect_h)};
         const TileGrid grid = frame_grid(file, j);
         auto chunks = grid_chunk_map(file, grid);
         if (!chunks) return std::unexpected(chunks.error());
@@ -575,8 +575,8 @@ Result<Image> decode_roi_frame(const WkFile& file, uint32_t frame_index, const P
     // Forward pass: frames 0..k-1 determine their canvas positions.
     for (uint32_t j = 0; j < frame_index; ++j) {
         const AnimFrame& frame = anim.frames[j];
-        const PixelRect frame_j_rect{frame.rect_x, frame.rect_y, frame.rect_x + frame.rect_w,
-                                     frame.rect_y + frame.rect_h};
+        const PixelRect frame_j_rect{frame.rect_x, frame.rect_y, static_cast<uint32_t>(frame.rect_x + frame.rect_w),
+                                     static_cast<uint32_t>(frame.rect_y + frame.rect_h)};
         const TileGrid grid = frame_grid(file, j);
         auto chunks = grid_chunk_map(file, grid);
         if (!chunks) return std::unexpected(chunks.error());
