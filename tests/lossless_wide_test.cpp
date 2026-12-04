@@ -489,3 +489,361 @@ TEST(LosslessWideTest, WideRoiAndGroupRoundTrip10Bit) {
                   0);
     }
 }
+
+// ---- Slice 3 (SPEC v0.2.16 Section 3.3 item 8; Slice 1 decision:
+// wide palette EXCLUDED in v1): rejection tests proving the exclusion
+// is clean on every path a palette tile can take into a 10/12-bit
+// file, plus encoder-side proof that no palette flag is ever written
+// at wide, and the 8-bit mirror (the encoder still chooses palette
+// at 8-bit). Nothing here builds a wide palette.
+
+namespace {
+
+// Transform-flags bit 0: palette path.
+constexpr uint8_t kPaletteFlag = 0x01;
+// Transform-flags bit 2: BEST path.
+constexpr uint8_t kBestFlag = 0x04;
+
+// Flags offset of the index-th TILE chunk in a complete .wk file
+// (same chunk walk as FindTileFlagsOffset, generalized). Returns 0
+// when the file has fewer TILE chunks.
+size_t FindTileFlagsOffsetAt(const std::vector<uint8_t>& file, size_t index) {
+    if (file.size() < 7) return 0;
+    size_t pos = 7;
+    size_t seen = 0;
+    while (pos + 9 <= file.size()) {
+        const bool is_tile = std::memcmp(file.data() + pos, "TILE", 4) == 0;
+        const uint32_t size = static_cast<uint32_t>(file[pos + 5]) |
+            (static_cast<uint32_t>(file[pos + 6]) << 8) |
+            (static_cast<uint32_t>(file[pos + 7]) << 16) |
+            (static_cast<uint32_t>(file[pos + 8]) << 24);
+        if (is_tile) {
+            const size_t payload = pos + 9;
+            if (payload + 9 > file.size()) return 0;
+            if (seen == index) return payload + 9;
+            ++seen;
+        }
+        pos += 9 + size;
+    }
+    return 0;
+}
+
+// Flags offsets of every TILE chunk in a complete .wk file, in order.
+std::vector<size_t> CollectTileFlagsOffsets(const std::vector<uint8_t>& file) {
+    std::vector<size_t> offsets;
+    for (size_t i = 0;; ++i) {
+        const size_t off = FindTileFlagsOffsetAt(file, i);
+        if (off == 0) break;
+        offsets.push_back(off);
+    }
+    return offsets;
+}
+
+// Two-color uint16 raster (checkerboard): the image class where the
+// 8-bit encoder picks the palette path, so the wide encoder's refusal
+// to write it is a real decision, not a vacuous one.
+std::vector<uint16_t> MakeTwoColorWideRaster(uint32_t w, uint32_t h,
+                                             uint8_t bit_depth) {
+    const uint16_t maxv = WideMaxv(bit_depth);
+    const uint16_t a[4] = {static_cast<uint16_t>(maxv / 10),
+                           static_cast<uint16_t>(maxv / 5),
+                           static_cast<uint16_t>(maxv / 3), maxv};
+    const uint16_t b[4] = {static_cast<uint16_t>(maxv * 9 / 10),
+                           static_cast<uint16_t>(maxv / 10),
+                           static_cast<uint16_t>(maxv / 2), maxv};
+    std::vector<uint16_t> img(static_cast<size_t>(w) * h * 4);
+    for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint16_t* c = ((x + y) % 2 == 0) ? a : b;
+            const size_t i = (static_cast<size_t>(y) * w + x) * 4;
+            for (int ch = 0; ch < 4; ++ch) img[i + ch] = c[ch];
+        }
+    return img;
+}
+
+Image MakeTwoColorWideImage(uint32_t w, uint32_t h, BitDepth bd) {
+    Image img(w, h, bd, true);
+    uint16_t* px = reinterpret_cast<uint16_t*>(img.pixels().data());
+    auto raster = MakeTwoColorWideRaster(w, h, static_cast<uint8_t>(bd));
+    std::memcpy(px, raster.data(), raster.size() * sizeof(uint16_t));
+    return img;
+}
+
+Image MakeTwoColor8Image(uint32_t w, uint32_t h) {
+    Image img(w, h, BitDepth::Bits8, true);
+    uint8_t* px = img.pixels().data();
+    const uint8_t a[4] = {25, 51, 85, 255};
+    const uint8_t b[4] = {229, 25, 127, 255};
+    for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint8_t* c = ((x + y) % 2 == 0) ? a : b;
+            const size_t i = (static_cast<size_t>(y) * w + x) * 4;
+            for (int ch = 0; ch < 4; ++ch) px[i + ch] = c[ch];
+        }
+    return img;
+}
+
+// A valid lossless 10/12-bit still file (whole-file encode of the
+// wide gradient raster), for patch-the-tile-flags rejection tests.
+std::vector<uint8_t> EncodeWideStill(uint32_t w, uint32_t h, BitDepth bd) {
+    Image img = MakeWideImage(w, h, bd, true);
+    EncoderConfig config;
+    config.lossless = true;
+    config.bit_depth = bd;
+    auto encoded = encode(img, config);
+    EXPECT_TRUE(encoded.has_value()) << encoded.error().message;
+    if (!encoded.has_value()) return {};
+    return *encoded;
+}
+
+}  // namespace
+
+TEST(LosslessWideTest, RejectsPaletteWithWideFlagAt12Bit) {
+    // 12-bit mirror of C2 (Slice 1): bit 0 + bit 3 in a 12-bit file
+    // must be rejected with the lossless validation error.
+    auto payload = ValidPayload8(8, 8);
+    ASSERT_FALSE(payload.empty());
+    payload[0] = kPaletteFlag | kWideFlag;
+    auto dec = lossless_decode(payload, 8, 8, 12);
+    ASSERT_FALSE(dec.has_value());
+    EXPECT_EQ(dec.error().code, ErrorCode::LosslessError);
+}
+
+TEST(LosslessWideTest, RejectsPaletteAt12Bit) {
+    // 12-bit mirror of C3 (Slice 1): a palette-path tile in a 12-bit
+    // file must be rejected.
+    auto payload = ValidPayload8(8, 8);
+    ASSERT_FALSE(payload.empty());
+    payload[0] = kPaletteFlag;
+    auto dec = lossless_decode(payload, 8, 8, 12);
+    ASSERT_FALSE(dec.has_value());
+    EXPECT_EQ(dec.error().code, ErrorCode::LosslessError);
+}
+
+TEST(LosslessWideTest, RejectsPaletteWithOtherFlagsAt12Bit) {
+    // Palette wins over every other flag combination: palette +
+    // adaptive tables + BEST in a 12-bit file is still a palette
+    // tile, so it is rejected before any of those paths is read.
+    auto payload = ValidPayload8(8, 8);
+    ASSERT_FALSE(payload.empty());
+    payload[0] = kPaletteFlag | kAdaptiveTablesFlag | kBestFlag;
+    auto dec = lossless_decode(payload, 8, 8, 12);
+    ASSERT_FALSE(dec.has_value());
+    EXPECT_EQ(dec.error().code, ErrorCode::LosslessError);
+}
+
+TEST(LosslessWideTest, TruncatedPalettePayloadAt10BitFailsWithoutCrash) {
+    // A palette-flagged payload truncated after the predictor byte
+    // must fail with the validation error, never by reading past the
+    // payload: the flag check fires before a single payload byte is
+    // parsed (SPEC Section 10 rules 8 and 17).
+    std::vector<uint8_t> payload = {kPaletteFlag, 11, 0x00};
+    auto dec = lossless_decode(payload, 8, 8, 10);
+    ASSERT_FALSE(dec.has_value());
+    EXPECT_EQ(dec.error().code, ErrorCode::LosslessError);
+}
+
+TEST(LosslessWideTest, GarbagePalettePayloadAt12BitFailsWithoutCrash) {
+    // Same rule with garbage instead of truncation, palette + wide
+    // flags together at 12-bit.
+    std::vector<uint8_t> payload = {static_cast<uint8_t>(kPaletteFlag | kWideFlag), 11};
+    payload.insert(payload.end(), 64, 0xFF);
+    auto dec = lossless_decode(payload, 8, 8, 12);
+    ASSERT_FALSE(dec.has_value());
+    EXPECT_EQ(dec.error().code, ErrorCode::LosslessError);
+}
+
+TEST(LosslessWideTest, RejectsPaletteTileIn10BitFile) {
+    // Palette tile in a 10-bit file, end to end through wk::decode:
+    // encode a real lossless 10-bit still, patch the first TILE
+    // chunk's flags byte to palette, decode must fail clean.
+    auto file = EncodeWideStill(64, 48, BitDepth::Bits10);
+    ASSERT_FALSE(file.empty());
+    const size_t flags_off = FindTileFlagsOffset(file);
+    ASSERT_NE(flags_off, 0u) << "no TILE chunk found in encoded file";
+    file[flags_off] = kPaletteFlag;
+    auto decoded = decode(file);
+    ASSERT_FALSE(decoded.has_value());
+    EXPECT_EQ(decoded.error().code, ErrorCode::LosslessError);
+}
+
+TEST(LosslessWideTest, RejectsPaletteTileIn12BitFile) {
+    // Same, at 12-bit.
+    auto file = EncodeWideStill(64, 48, BitDepth::Bits12);
+    ASSERT_FALSE(file.empty());
+    const size_t flags_off = FindTileFlagsOffset(file);
+    ASSERT_NE(flags_off, 0u) << "no TILE chunk found in encoded file";
+    file[flags_off] = kPaletteFlag;
+    auto decoded = decode(file);
+    ASSERT_FALSE(decoded.has_value());
+    EXPECT_EQ(decoded.error().code, ErrorCode::LosslessError);
+}
+
+TEST(LosslessWideTest, RejectsPaletteTileInAnimationFrame10Bit) {
+    // Palette tile owned by animation frame 1 (10-bit lossless):
+    // two full-canvas frames sharing three of four quadrants, so
+    // frame 1 owns exactly the last TILE chunk (its differing
+    // quadrant); the other tiles are reused from frame 0 via REFR.
+    // Patching only that last tile must leave frame 0 decoding fine
+    // (control) and make frame 1 fail with the validation error.
+    const uint16_t maxv = WideMaxv(10);
+    auto quad = [&](uint16_t a, uint16_t b, uint16_t c, uint16_t d) {
+        Image img(128, 128, BitDepth::Bits10, true);
+        uint16_t* px = reinterpret_cast<uint16_t*>(img.pixels().data());
+        for (uint32_t y = 0; y < 128; ++y) {
+            for (uint32_t x = 0; x < 128; ++x) {
+                const uint16_t v = (y < 64) ? (x < 64 ? a : b)
+                                            : (x < 64 ? c : d);
+                const size_t i = (static_cast<size_t>(y) * 128 + x) * 4;
+                px[i + 0] = v;
+                px[i + 1] = static_cast<uint16_t>(maxv - v);
+                px[i + 2] = static_cast<uint16_t>(v / 2);
+                px[i + 3] = maxv;
+            }
+        }
+        return img;
+    };
+    Image frame0 = quad(100, 400, 700, 1000);
+    Image frame1 = quad(100, 400, 700, 37);
+    EncoderConfig config;
+    config.lossless = true;
+    config.bit_depth = BitDepth::Bits10;
+    config.tile_size_log2 = 6;
+    AnimFrameInput f0;
+    f0.image = frame0;
+    f0.delay_ms = 100;
+    AnimFrameInput f1;
+    f1.image = frame1;
+    f1.delay_ms = 100;
+    config.animation.frames = {std::move(f0), std::move(f1)};
+    config.animation.loop_count = 0;
+    config.animation.background_rgba = 0x00000000u;
+    auto encoded = encode_animation(config);
+    ASSERT_TRUE(encoded.has_value()) << encoded.error().message;
+
+    const auto offsets = CollectTileFlagsOffsets(*encoded);
+    ASSERT_GE(offsets.size(), 2u) << "expected tiles from both frames";
+    (*encoded)[offsets.back()] = kPaletteFlag;
+
+    // Control: frame 0 does not read the patched tile.
+    auto dec0 = decode_frame(*encoded, 0);
+    ASSERT_TRUE(dec0.has_value()) << dec0.error().message;
+    ExpectImagesEqual(*dec0, frame0);
+    // Frame 1 owns the patched tile: clean rejection.
+    auto dec1 = decode_frame(*encoded, 1);
+    ASSERT_FALSE(dec1.has_value());
+    EXPECT_EQ(dec1.error().code, ErrorCode::LosslessError);
+}
+
+TEST(LosslessWideTest, RejectsPaletteTileInRoiAndGroup10Bit) {
+    // Palette tile inside a 10-bit still's tile grid (300x300, 2x2
+    // tiles at 256): patch tile index 1 (x in [256,300), y in
+    // [0,256)) and prove the ROI and GRUP paths reject it, while the
+    // untouched tile next to it still decodes.
+    auto file = EncodeWideStill(300, 300, BitDepth::Bits10);
+    ASSERT_FALSE(file.empty());
+    const auto offsets = CollectTileFlagsOffsets(file);
+    ASSERT_EQ(offsets.size(), 4u) << "expected 2x2 tiles";
+    file[offsets[1]] = kPaletteFlag;
+
+    // ROI covering only the patched tile.
+    auto roi_bad = decode_roi(file, 260, 10, 30, 30, 0);
+    ASSERT_FALSE(roi_bad.has_value());
+    EXPECT_EQ(roi_bad.error().code, ErrorCode::LosslessError);
+
+    // The group owning the patched tile.
+    auto groups = list_groups(file, 0);
+    ASSERT_TRUE(groups.has_value()) << groups.error().message;
+    ASSERT_EQ(groups->size(), 4u);
+    const GroupInfo* bad_group = nullptr;
+    const GroupInfo* good_group = nullptr;
+    for (const auto& g : *groups) {
+        if (g.x == 256 && g.y == 0) bad_group = &g;
+        if (g.x == 0 && g.y == 0) good_group = &g;
+    }
+    ASSERT_NE(bad_group, nullptr) << "no group at (256,0)";
+    ASSERT_NE(good_group, nullptr) << "no group at (0,0)";
+    auto bad = decode_group(file, bad_group->group_index, 0);
+    ASSERT_FALSE(bad.has_value());
+    EXPECT_EQ(bad.error().code, ErrorCode::LosslessError);
+
+    // Controls: the untouched tile and its ROI still decode.
+    auto good = decode_group(file, good_group->group_index, 0);
+    ASSERT_TRUE(good.has_value()) << good.error().message;
+    auto roi_good = decode_roi(file, 10, 10, 30, 30, 0);
+    ASSERT_TRUE(roi_good.has_value()) << roi_good.error().message;
+}
+
+TEST(LosslessWideTest, WideEncoderNeverWritesPaletteFlag10Bit) {
+    // Encoder side: a 2-color image is exactly where the 8-bit
+    // encoder picks the palette path, so the wide encoder's flags
+    // byte must carry bit 3 and never bit 0.
+    auto raster = MakeTwoColorWideRaster(16, 16, 10);
+    auto enc = lossless_encode(
+        reinterpret_cast<const uint8_t*>(raster.data()), 16, 16, 10);
+    ASSERT_TRUE(enc.has_value()) << enc.error().message;
+    ASSERT_GE(enc->size(), 2u);
+    EXPECT_EQ((*enc)[0] & kPaletteFlag, 0);
+    EXPECT_NE((*enc)[0] & kWideFlag, 0);
+    auto dec = lossless_decode(*enc, 16, 16, 10);
+    ASSERT_TRUE(dec.has_value()) << dec.error().message;
+    EXPECT_EQ(std::memcmp(dec->data(), raster.data(),
+                          raster.size() * sizeof(uint16_t)),
+              0);
+}
+
+TEST(LosslessWideTest, WideEncoderNeverWritesPaletteFlag12Bit) {
+    auto raster = MakeTwoColorWideRaster(16, 16, 12);
+    auto enc = lossless_encode(
+        reinterpret_cast<const uint8_t*>(raster.data()), 16, 16, 12);
+    ASSERT_TRUE(enc.has_value()) << enc.error().message;
+    ASSERT_GE(enc->size(), 2u);
+    EXPECT_EQ((*enc)[0] & kPaletteFlag, 0);
+    EXPECT_NE((*enc)[0] & kWideFlag, 0);
+    auto dec = lossless_decode(*enc, 16, 16, 12);
+    ASSERT_TRUE(dec.has_value()) << dec.error().message;
+    EXPECT_EQ(std::memcmp(dec->data(), raster.data(),
+                          raster.size() * sizeof(uint16_t)),
+              0);
+}
+
+TEST(LosslessWideTest, WholeFileWideEncoderNeverWritesPaletteFlag) {
+    // Whole-file version: a 2-color 300x300 10-bit still (2x2 tiles)
+    // must carry no palette flag on any tile — neither the
+    // whole-image palette (skipped above 8-bit in encoder.cpp) nor
+    // any per-tile palette — and must round-trip bit-exact.
+    Image img = MakeTwoColorWideImage(300, 300, BitDepth::Bits10);
+    EncoderConfig config;
+    config.lossless = true;
+    config.bit_depth = BitDepth::Bits10;
+    auto encoded = encode(img, config);
+    ASSERT_TRUE(encoded.has_value()) << encoded.error().message;
+    const auto offsets = CollectTileFlagsOffsets(*encoded);
+    ASSERT_EQ(offsets.size(), 4u) << "expected 2x2 tiles";
+    for (const size_t off : offsets) {
+        EXPECT_EQ((*encoded)[off] & kPaletteFlag, 0)
+            << "palette flag set on a wide tile";
+        EXPECT_NE((*encoded)[off] & kWideFlag, 0);
+    }
+    auto decoded = decode(*encoded);
+    ASSERT_TRUE(decoded.has_value()) << decoded.error().message;
+    ExpectImagesEqual(*decoded, img);
+}
+
+TEST(LosslessWideTest, EightBitEncoderStillChoosesPalette) {
+    // The 8-bit mirror: the same 2-color image at 8-bit must still
+    // take the palette path (flags bit 0 set) and round-trip
+    // bit-exact — the exclusion is wide-only, not a palette removal.
+    Image img = MakeTwoColor8Image(64, 48);
+    EncoderConfig config;
+    config.lossless = true;
+    auto encoded = encode(img, config);
+    ASSERT_TRUE(encoded.has_value()) << encoded.error().message;
+    const size_t flags_off = FindTileFlagsOffset(*encoded);
+    ASSERT_NE(flags_off, 0u) << "no TILE chunk found in encoded file";
+    EXPECT_NE((*encoded)[flags_off] & kPaletteFlag, 0)
+        << "8-bit encoder stopped choosing the palette path";
+    auto decoded = decode(*encoded);
+    ASSERT_TRUE(decoded.has_value()) << decoded.error().message;
+    ExpectImagesEqual(*decoded, img);
+}
