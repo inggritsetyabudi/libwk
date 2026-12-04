@@ -82,6 +82,15 @@ void undo_subtract_green16(uint16_t* rgba, uint32_t width, uint32_t height,
 
 
 
+// Palette (SPEC v0.2.16 Section 3.3 item 8): 8-bit only in v1. Each
+// color is one uint32_t (4 bytes, R, G, B, A order); a 12-bit RGBA
+// color needs 48 bits and does not fit, so there is no wide palette:
+// the wide encoder never writes it and the wide decoder rejects any
+// palette-path tile at 10/12-bit. Reopening needs measured evidence
+// (Slice 1 report): a real 10/12-bit image with at most 256 distinct
+// colors where the wide predictor path loses by >= 2x against a 64-bit
+// palette estimate. Until that evidence exists, this exclusion is a
+// decision, not unfinished work. #bitdepth
 struct Palette {
     uint32_t colors[256];
     int      count = 0;
@@ -144,6 +153,9 @@ Result<void> lz_decode_indices(const std::vector<LzToken>& tokens, uint8_t* indi
 // when the image has more than 256 colors. The caller writes the
 // transform-flags and predictor-mode bytes around it; the predictor
 // mode is meaningless on the palette path (the decoder ignores it).
+// 8-bit only in v1 (SPEC 3.3 item 8): the wide path never calls this —
+// lossless_encode routes 10/12-bit to lossless_encode_wide first, and
+// the whole-image palette in encoder.cpp is skipped above 8-bit.
 [[nodiscard]] std::optional<std::vector<uint8_t>> lossless_encode_palette(
     const uint8_t* rgba, uint32_t width, uint32_t height);
 
