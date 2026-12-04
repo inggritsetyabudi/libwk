@@ -25,6 +25,7 @@ if(WK_BUILD_TESTS)
 
     wk_add_test(rans_test tests/rans_test.cpp)
     wk_add_test(lossless_best_test tests/lossless_best_test.cpp)
+    wk_add_test(lossless_wide_test tests/lossless_wide_test.cpp)
     wk_add_test(group_roi_test tests/group_roi_test.cpp)
     wk_add_test(group_test tests/group_test.cpp)
     wk_add_test(roundtrip_test tests/roundtrip_test.cpp)
