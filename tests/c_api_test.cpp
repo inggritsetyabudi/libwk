@@ -201,5 +201,5 @@ TEST(CApiTest, VersionMatchesSpec) {
     // Pins the C API version to the SPEC/CMake version, so it cannot
     // silently go stale again (it stayed "0.2.1" through V11 / 0.2.6).
     ASSERT_NE(wk_version(), nullptr);
-    EXPECT_STREQ(wk_version(), "0.2.15");
+    EXPECT_STREQ(wk_version(), "0.2.16");
 }
