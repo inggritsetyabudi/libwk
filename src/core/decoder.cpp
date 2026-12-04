@@ -285,11 +285,13 @@ Result<Image> decode_lossless_single_tile(const WkFile& file, size_t tile_index)
         std::memcpy(output.pixels().data(), decoded->data(),
                     std::min(decoded->size(), output.pixels().size()));
     } else {
+        // #bitdepth: drop the alpha sample — 3 of 4 samples per
+        // pixel, 1 or 2 bytes each.
+        const size_t bps = hdr.bit_depth > 8 ? 2 : 1;
         const size_t pixel_count = static_cast<size_t>(width) * height;
         for (size_t i = 0; i < pixel_count; ++i) {
-            output.pixels()[i * 3 + 0] = (*decoded)[i * 4 + 0];
-            output.pixels()[i * 3 + 1] = (*decoded)[i * 4 + 1];
-            output.pixels()[i * 3 + 2] = (*decoded)[i * 4 + 2];
+            std::memcpy(output.pixels().data() + i * 3 * bps,
+                        decoded->data() + i * 4 * bps, 3 * bps);
         }
     }
     return output;
@@ -319,18 +321,18 @@ Result<Image> decode_lossless_region(const WkFile& file, size_t tile_begin, size
 
         const uint32_t dst_x0 = tile_header.tile_x * tile_size - rect_x;
         const uint32_t dst_y0 = tile_header.tile_y * tile_size - rect_y;
+        // #bitdepth: 1 or 2 bytes per sample.
+        const size_t bps = hdr.bit_depth > 8 ? 2 : 1;
         for (uint32_t y = 0; y < th; ++y) {
             uint8_t* dst_row = output.row(dst_y0 + y);
             for (uint32_t x = 0; x < tw; ++x) {
-                const size_t src = (static_cast<size_t>(y) * tw + x) * 4;
+                const size_t src = (static_cast<size_t>(y) * tw + x) * 4 * bps;
                 if (hdr.has_alpha()) {
-                    uint8_t* dst = dst_row + (dst_x0 + x) * 4;
-                    std::memcpy(dst, tile_decoded->data() + src, 4);
+                    uint8_t* dst = dst_row + (dst_x0 + x) * 4 * bps;
+                    std::memcpy(dst, tile_decoded->data() + src, 4 * bps);
                 } else {
-                    uint8_t* dst = dst_row + (dst_x0 + x) * 3;
-                    dst[0] = (*tile_decoded)[src + 0];
-                    dst[1] = (*tile_decoded)[src + 1];
-                    dst[2] = (*tile_decoded)[src + 2];
+                    uint8_t* dst = dst_row + (dst_x0 + x) * 3 * bps;
+                    std::memcpy(dst, tile_decoded->data() + src, 3 * bps);
                 }
             }
         }

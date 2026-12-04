@@ -47,10 +47,13 @@ enum class LosslessPred : uint8_t {
 // palette path; bit 1 selects adaptive frequency tables (see
 // coeff_table_stream.h) instead of raw 256 x uint16 tables on the
 // non-palette path; bit 2 selects the BEST payload (SPEC v0.2.12
-// Section 3.3 items 4-5). Bits 3-7 are reserved and must be zero.
+// Section 3.3 items 4-5); bit 3 selects wide (10/12-bit) samples
+// (SPEC v0.2.16 Section 3.3 items 6-7), only together with bit 1 and
+// only on the non-palette path. Bits 4-7 are reserved and must be zero.
 inline constexpr uint8_t kLosslessTransformFlagPalette = 0x01;
 inline constexpr uint8_t kLosslessTransformFlagAdaptiveTables = 0x02;
 inline constexpr uint8_t kLosslessTransformFlagBest = 0x04;
+inline constexpr uint8_t kLosslessTransformFlagWide = 0x08;
 
 // BEST residual coder path (SPEC v0.2.12, Section 3.3 item 4): the
 // per-tile winning-only choice among the four residual coders.
@@ -67,6 +70,15 @@ enum class LosslessBestPath : uint8_t {
 
 void apply_subtract_green(uint8_t* rgba, uint32_t width, uint32_t height);
 void undo_subtract_green(uint8_t* rgba, uint32_t width, uint32_t height);
+
+// Wide subtract-green (SPEC v0.2.16 Section 3.3 item 6): channel 0
+// holds (R - G) mod 2^bd and channel 2 holds (B - G) mod 2^bd, channels
+// 1 (G) and 3 (A) unchanged; the inverse adds modulo 2^bd. Samples are
+// uint16 in [0, 2^bd - 1], RGBA order. #bitdepth
+void apply_subtract_green16(uint16_t* rgba, uint32_t width, uint32_t height,
+                            uint8_t bit_depth);
+void undo_subtract_green16(uint16_t* rgba, uint32_t width, uint32_t height,
+                           uint8_t bit_depth);
 
 
 
@@ -109,6 +121,21 @@ Result<void> lz_decode_indices(const std::vector<LzToken>& tokens, uint8_t* indi
 
 [[nodiscard]] Result<std::vector<uint8_t>> lossless_encode(
     const uint8_t* rgba, uint32_t width, uint32_t height,
+    uint8_t bit_depth);
+
+// Wide tile encode/decode (SPEC v0.2.16 Section 3.3 items 6-7): samples
+// are uint16 in [0, 2^bd - 1], RGBA order, 4 samples per pixel; the
+// payload carries transform-flags bit 3. The palette path is 8-bit
+// only in v1, so the wide encoder never writes it and the wide decoder
+// rejects any palette-path tile at 10/12-bit. lossless_encode /
+// lossless_decode dispatch to these for bit_depth 10/12 (the byte
+// buffer holds the uint16 samples little-endian, 8 bytes per pixel).
+// #bitdepth
+[[nodiscard]] Result<std::vector<uint8_t>> lossless_encode_wide(
+    const uint16_t* rgba16, uint32_t width, uint32_t height,
+    uint8_t bit_depth);
+[[nodiscard]] Result<std::vector<uint16_t>> lossless_decode_wide(
+    std::span<const uint8_t> data, uint32_t width, uint32_t height,
     uint8_t bit_depth);
 
 

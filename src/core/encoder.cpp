@@ -114,6 +114,24 @@ static std::vector<uint8_t> expand_rgb8_to_rgba8(const Image& image) {
     return expanded;
 }
 
+// #bitdepth: RGB16 (3 samples, 2 B each) to RGBA16, alpha = full-scale
+// ((1<<bd)-1). The wide lossless path needs 4 samples per pixel.
+static std::vector<uint16_t> expand_rgb16_to_rgba16(const Image& image) {
+    const uint16_t maxv = static_cast<uint16_t>(
+        (1u << static_cast<unsigned>(image.bit_depth())) - 1);
+    const size_t pixel_count =
+        static_cast<size_t>(image.width()) * image.height();
+    std::vector<uint16_t> expanded(pixel_count * 4, maxv);
+    const uint16_t* pixels =
+        reinterpret_cast<const uint16_t*>(image.pixels().data());
+    for (size_t i = 0; i < pixel_count; ++i) {
+        expanded[i * 4 + 0] = pixels[i * 3 + 0];
+        expanded[i * 4 + 1] = pixels[i * 3 + 1];
+        expanded[i * 4 + 2] = pixels[i * 3 + 2];
+    }
+    return expanded;
+}
+
 // A tile is a smooth chroma ramp when its chroma spans a wide range
 // (mean_deviation) yet changes only gradually (both gradients small) with
 // no strong color edges. Only such tiles get the finer low-frequency
@@ -171,16 +189,25 @@ static Result<FrameTiles> encode_image_tiles(
     FrameTiles out;
 
     if (config.lossless) {
-        if (bit_depth != 8) {
+        // #bitdepth: 10/12-bit lossless goes through the wide encoder
+        // (SPEC v0.2.16 Section 3.3 item 6); the palette payload is
+        // 8-bit only in v1, so no whole-image palette at 10/12-bit.
+        if (bit_depth != 8 && bit_depth != 10 && bit_depth != 12) {
             return std::unexpected(Error{ErrorCode::UnsupportedFeature,
-                "lossless currently only supports 8-bit"});
+                "lossless bit depth must be 8, 10, or 12"});
         }
 
         std::vector<uint8_t> expanded_rgb;
+        std::vector<uint16_t> expanded_rgb16;
         const uint8_t* lossless_pixels = image.pixels().data();
         if (!source_has_alpha && config.bit_depth == BitDepth::Bits8) {
             expanded_rgb = expand_rgb8_to_rgba8(image);
             lossless_pixels = expanded_rgb.data();
+        }
+        if (!source_has_alpha && config.bit_depth != BitDepth::Bits8) {
+            expanded_rgb16 = expand_rgb16_to_rgba16(image);
+            lossless_pixels =
+                reinterpret_cast<const uint8_t*>(expanded_rgb16.data());
         }
 
         // Per-tile lossless (v0.2.8): the predictor path is split into
@@ -194,24 +221,33 @@ static Result<FrameTiles> encode_image_tiles(
         // choice is by true file size.
         constexpr size_t kPerTileOverhead = 18;
 
-        auto palette_payload =
-            lossless_encode_palette(lossless_pixels, width, height);
+        // #bitdepth: the palette payload is 8-bit only in v1 (SPEC
+        // 3.3 item 8), so no whole-image palette at 10/12-bit; the
+        // per-tile predictor path always wins there.
+        std::optional<std::vector<uint8_t>> palette_payload;
+        if (bit_depth == 8) {
+            palette_payload =
+                lossless_encode_palette(lossless_pixels, width, height);
+        }
 
         std::vector<std::vector<uint8_t>> tile_payloads;
         tile_payloads.reserve(static_cast<size_t>(tiles_x) * tiles_y);
         size_t per_tile_total = 0;
+        // #bitdepth: 4 B/px at 8-bit, 8 B/px at 10/12-bit (uint16
+        // samples, 4 per pixel).
+        const size_t lossless_bpp = bit_depth == 8 ? 4 : 8;
         for (uint32_t ty = 0; ty < tiles_y; ++ty) {
             for (uint32_t tx = 0; tx < tiles_x; ++tx) {
                 const uint32_t tw = std::min(tile_size, width - tx * tile_size);
                 const uint32_t th = std::min(tile_size, height - ty * tile_size);
                 std::vector<uint8_t> tile_rgba(
-                    static_cast<size_t>(tw) * th * 4);
+                    static_cast<size_t>(tw) * th * lossless_bpp);
                 for (uint32_t y = 0; y < th; ++y) {
-                    std::memcpy(tile_rgba.data() + static_cast<size_t>(y) * tw * 4,
+                    std::memcpy(tile_rgba.data() + static_cast<size_t>(y) * tw * lossless_bpp,
                                 lossless_pixels +
                                     (static_cast<size_t>(ty * tile_size + y) * width +
-                                     tx * tile_size) * 4,
-                                static_cast<size_t>(tw) * 4);
+                                     tx * tile_size) * lossless_bpp,
+                                static_cast<size_t>(tw) * lossless_bpp);
                 }
                 auto encoded_tile = lossless_encode(tile_rgba.data(), tw, th,
                                                     bit_depth);
