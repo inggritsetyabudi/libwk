@@ -1896,11 +1896,12 @@ Result<TileEncodeResult> encode_lossy_tile(
         // #tilt: V13 — same promotion accounting as V12, but the Y
         // and chroma payloads use prefix-energy tilted tables
         // (alpha stays merged-only: tilt is luma+chroma only).
-        // 8-bit only: the multipliers were trained on 8-bit
-        // magnitudes. Take V13 only when its total is strictly
-        // smaller than the best layout so far (V12 when taken,
-        // else the would-be layout).
-        if (use_rans_modes_spans && bit_depth == 8) {
+        // The multipliers were trained on 8-bit magnitudes; the
+        // Slice 4 probe measured the transfer to 10/12-bit
+        // (ΔPSNR 0.00, q75 −0.65%/−0.86%). Take V13 only when its
+        // total is strictly smaller than the best layout so far
+        // (V12 when taken, else the would-be layout).
+        if (use_rans_modes_spans) {
             LossyCoeffStreamConfig tilted_coeff_config = merged_coeff_config;
             tilted_coeff_config.use_tilted_tables = true;
             tilted_coeff_config.tilt_plane_group = 0;
