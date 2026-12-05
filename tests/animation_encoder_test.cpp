@@ -22,6 +22,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <vector>
@@ -173,6 +174,94 @@ TEST(AnimationEncoderTest, LossyFramesMatchStillEncodes) {
     auto frame1 = decode_frame(*encoded, 1);
     ASSERT_TRUE(frame1.has_value()) << frame1.error().message;
     expect_images_equal(*frame1, *decoded1);
+}
+
+// #bitdepth Slice 4: lossy 10-bit animation. Same pattern as
+// LossyFramesMatchStillEncodes, at 10-bit: frame 1 shares three of
+// four quadrants with frame 0 (exercises inter-frame REFR + the
+// 10-bit lossy tile path), the fourth quadrant changes. Each decoded
+// frame must equal the same frame encoded as a still with the same
+// config — pixel-exact, because the frame's tiles ARE the still's
+// tiles.
+Image make_gradient_10bit(uint32_t w, uint32_t h, uint16_t b_shift) {
+    Image img(w, h, BitDepth::Bits10, false);
+    auto* px = reinterpret_cast<uint16_t*>(img.pixels().data());
+    uint32_t state = 12345;
+    auto rnd = [&]() {
+        state = state * 1664525u + 1013904223u;
+        return (state >> 16) & 0x7fff;
+    };
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const size_t i = (static_cast<size_t>(y) * w + x) * 3;
+            uint16_t r = static_cast<uint16_t>((static_cast<uint32_t>(x) * 1023) / (w - 1));
+            uint16_t g = static_cast<uint16_t>((static_cast<uint32_t>(y) * 1023) / (h - 1));
+            uint16_t b = static_cast<uint16_t>(512 + b_shift);
+            if (x >= w / 2) {
+                // Checkerboard periode 8 px (satu blok DCT) + noise
+                // ringan: cukup tepi/tekstur untuk melatih REFR + jalur
+                // tile 10-bit, tapi BUKAN checkerboard 2 px amplitudo
+                // penuh + noise +-128: itu membuat encode 10-bit di bawah
+                // ASan >39 menit (hotspot Slice 0, tail_magnitude
+                // O(limit^2) pada blok max-|q|; Slice 6, bukan tugas tes
+                // ini — alasan yang sama dengan fixture group_roi_test).
+                // Kontrak tes (frame == still, piksel-persis) tidak
+                // bergantung pada amplitudo konten.
+                const uint16_t chk = ((x / 8 + y / 8) % 2 == 0) ? 1023 : 0;
+                const int noise = static_cast<int>(rnd() % 16) - 8;
+                r = static_cast<uint16_t>(std::clamp(static_cast<int>(chk) + noise * 4, 0, 1023));
+                g = static_cast<uint16_t>(std::clamp(static_cast<int>(b) + noise * 4, 0, 1023));
+                b = static_cast<uint16_t>(std::clamp(static_cast<int>(g) + (noise / 2) * 4, 0, 1023));
+            }
+            px[i + 0] = r;
+            px[i + 1] = g;
+            px[i + 2] = b;
+        }
+    }
+    return img;
+}
+
+TEST(AnimationEncoderTest, Lossy10BitFramesMatchStillEncodes) {
+    auto frame0_img = make_gradient_10bit(128, 128, 0);
+    auto frame1_img = make_gradient_10bit(128, 128, 0);
+    // Change only the bottom-right quadrant of frame 1 (x>=64, y>=64).
+    {
+        auto* px = reinterpret_cast<uint16_t*>(frame1_img.pixels().data());
+        for (uint32_t y = 64; y < 128; ++y) {
+            for (uint32_t x = 64; x < 128; ++x) {
+                const size_t i = (static_cast<size_t>(y) * 128 + x) * 3;
+                px[i + 0] = static_cast<uint16_t>(1023 - px[i + 0]);
+                px[i + 1] = static_cast<uint16_t>(1023 - px[i + 1]);
+            }
+        }
+    }
+    auto config = anim_config({frame(frame0_img), frame(frame1_img)});
+    config.bit_depth = BitDepth::Bits10;
+    config.quality = 75.0f;
+    auto encoded = encode_animation(config);
+    ASSERT_TRUE(encoded.has_value()) << encoded.error().message;
+
+    EncoderConfig still_config;
+    still_config.tile_size_log2 = 6;
+    still_config.bit_depth = BitDepth::Bits10;
+    still_config.quality = 75.0f;
+    auto still0 = encode(frame0_img, still_config);
+    ASSERT_TRUE(still0.has_value());
+    auto decoded0 = decode(*still0);
+    ASSERT_TRUE(decoded0.has_value());
+    auto got0 = decode_frame(*encoded, 0);
+    ASSERT_TRUE(got0.has_value()) << got0.error().message;
+    EXPECT_EQ(got0->bit_depth(), BitDepth::Bits10);
+    expect_images_equal(*got0, *decoded0);
+
+    auto still1 = encode(frame1_img, still_config);
+    ASSERT_TRUE(still1.has_value());
+    auto decoded1 = decode(*still1);
+    ASSERT_TRUE(decoded1.has_value());
+    auto got1 = decode_frame(*encoded, 1);
+    ASSERT_TRUE(got1.has_value()) << got1.error().message;
+    EXPECT_EQ(got1->bit_depth(), BitDepth::Bits10);
+    expect_images_equal(*got1, *decoded1);
 }
 
 TEST(AnimationEncoderTest, OverBlendsAlpha) {

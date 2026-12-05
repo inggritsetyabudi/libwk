@@ -376,6 +376,105 @@ TEST(HdrTest, Roundtrip12BitGradientTextureQ75SpotCheck) {
     EXPECT_GE(r.ssim, 0.989) << "audit H4: 0.99054";
 }
 
+// #bitdepth Slice 4: the 12-bit matrix is no longer a spot check —
+// gradient texture at q50/q75/q85. Floors are set from the measured
+// Slice 4 operating point with margin, like the 10-bit floors above:
+// q50 30.46 dB / 0.94730 / 4.293 B; q85 43.23 dB / 0.99718 / 13.788 B
+// (q75 36.96 dB / 0.99054 in the spot check above).
+TEST(HdrTest, Roundtrip12BitGradientTextureQ50Q85) {
+    Image img = make_gradient_texture(128, 128, BitDepth::Bits12);
+    {
+        const Roundtrip r = roundtrip(img, 50, BitDepth::Bits12, CICP{9, 16, 9, true});
+        EXPECT_GE(r.psnr, 30.0) << "measured: 30.46 dB";
+        EXPECT_GE(r.ssim, 0.94) << "measured: 0.94730";
+    }
+    {
+        const Roundtrip r = roundtrip(img, 85, BitDepth::Bits12, CICP{9, 16, 9, true});
+        EXPECT_GE(r.psnr, 42.5) << "measured: 43.23 dB";
+        EXPECT_GE(r.ssim, 0.996) << "measured: 0.99718";
+    }
+}
+
+// Upscale a 10-bit fixture to 12-bit (v << 2, exact, no rounding):
+// the same content at 12-bit precision, for the 12-bit pipeline
+// matrix. The 10-bit fixtures stay untouched (their tests keep the
+// exact inputs they were measured on).
+Image to_12bit(const Image& img10) {
+    Image img12(img10.width(), img10.height(), BitDepth::Bits12, false);
+    const auto* s = px16(img10);
+    auto* d = px16(img12);
+    const size_t n = static_cast<size_t>(img10.width()) * img10.height() * 3;
+    for (size_t i = 0; i < n; ++i) d[i] = static_cast<uint16_t>(s[i] << 2);
+    return img12;
+}
+
+// #bitdepth Slice 4: pipeline scenes at 12-bit q75 — the 10-bit
+// matrix (Roundtrip10BitPipelineScenesQ75) lifted to 12-bit. Floors
+// from the measured Slice 4 operating point with margin: ramp 60.61
+// dB / 0.99922 / 1.436 B; skin 48.47 / 0.98650 / 904 B; wcg 54.31 /
+// 0.99314 / 1.801 B; edge 63.72 / 0.99833 / 555 B; tex256 36.92 /
+// 0.98988 / 28.691 B.
+TEST(HdrTest, Roundtrip12BitPipelineScenesQ75) {
+    const CICP cicp{9, 16, 9, true};
+    {
+        const Roundtrip r = roundtrip(to_12bit(make_ramp_scene()), 75, BitDepth::Bits12, cicp);
+        EXPECT_GE(r.psnr, 60.0) << "measured: 60.61 dB";
+        EXPECT_GE(r.ssim, 0.999) << "measured: 0.99922";
+    }
+    {
+        const Roundtrip r = roundtrip(to_12bit(make_skin_scene()), 75, BitDepth::Bits12, cicp);
+        EXPECT_GE(r.psnr, 48.0) << "measured: 48.47 dB";
+        EXPECT_GE(r.ssim, 0.985) << "measured: 0.98650";
+    }
+    {
+        const Roundtrip r = roundtrip(to_12bit(make_wcg_scene()), 75, BitDepth::Bits12, cicp);
+        EXPECT_GE(r.psnr, 53.5) << "measured: 54.31 dB";
+        EXPECT_GE(r.ssim, 0.992) << "measured: 0.99314";
+    }
+    {
+        const Roundtrip r = roundtrip(to_12bit(make_edge_scene()), 75, BitDepth::Bits12, cicp);
+        EXPECT_GE(r.psnr, 63.0) << "measured: 63.72 dB";
+        EXPECT_GE(r.ssim, 0.998) << "measured: 0.99833";
+    }
+    {
+        const Roundtrip r = roundtrip(make_gradient_texture(256, 256, BitDepth::Bits12),
+                                      75, BitDepth::Bits12, cicp);
+        EXPECT_GE(r.psnr, 36.4) << "measured: 36.92 dB";
+        EXPECT_GE(r.ssim, 0.988) << "measured: 0.98988";
+    }
+}
+
+// #bitdepth Slice 4: ramp gate extended to q50/q85 (SPEC 8.2 so far
+// records only q75: 10-bit 61.68 dB). The ramp is the smooth-gradient
+// gate: a regression in gradient handling shows here first. Floors
+// from the measured Slice 4 operating point with margin: 10-bit q50
+// 53.83 dB / 0.99544 / 1.221 B, q85 60.94 / 0.99947 / 1.420 B; 12-bit
+// q50 53.82 / 0.99544 / 1.192 B, q85 62.93 / 0.99961 / 1.304 B.
+TEST(HdrTest, RampGateQ50Q85) {
+    const CICP cicp{9, 16, 9, true};
+    for (uint8_t bd_int : {10, 12}) {
+        const BitDepth bd = static_cast<BitDepth>(bd_int);
+        const Image ramp = (bd == BitDepth::Bits12) ? to_12bit(make_ramp_scene())
+                                                    : make_ramp_scene();
+        for (float q : {50.0f, 85.0f}) {
+            const Roundtrip r = roundtrip(ramp, q, bd, cicp);
+            if (bd_int == 10 && q == 50.0f) {
+                EXPECT_GE(r.psnr, 53.0) << "measured: 53.83 dB";
+                EXPECT_GE(r.ssim, 0.995) << "measured: 0.99544";
+            } else if (bd_int == 10 && q == 85.0f) {
+                EXPECT_GE(r.psnr, 60.0) << "measured: 60.94 dB";
+                EXPECT_GE(r.ssim, 0.999) << "measured: 0.99947";
+            } else if (bd_int == 12 && q == 50.0f) {
+                EXPECT_GE(r.psnr, 53.0) << "measured: 53.82 dB";
+                EXPECT_GE(r.ssim, 0.995) << "measured: 0.99544";
+            } else {
+                EXPECT_GE(r.psnr, 62.0) << "measured: 62.93 dB";
+                EXPECT_GE(r.ssim, 0.999) << "measured: 0.99961";
+            }
+        }
+    }
+}
+
 // HLG is signalled and round-tripped in v1, not fully measured:
 // same content with transfer 18 must behave like PQ (slice 0 Section 2.5:
 // identical size/PSNR/SSIM on ramp q75, because pipeline A never

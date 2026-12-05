@@ -229,6 +229,85 @@ TEST(GroupRoiTest, DecodeGroupIdenticalToFullDecode) {
     }
 }
 
+// #bitdepth Slice 4: group + ROI decode on lossy 10/12-bit files.
+// Same contract as DecodeGroupIdenticalToFullDecode, at both depths:
+// every group and a tile-crossing ROI decode pixel-identical to the
+// same region of the full decode (same tiles, same decode path).
+Image make_gradient_16bit(uint32_t w, uint32_t h, BitDepth bd) {
+    Image img(w, h, bd, false);
+    const uint16_t maxv = static_cast<uint16_t>((1u << static_cast<unsigned>(bd)) - 1u);
+    auto* px = reinterpret_cast<uint16_t*>(img.pixels().data());
+    uint32_t state = 12345;
+    auto rnd = [&]() {
+        state = state * 1664525u + 1013904223u;
+        return (state >> 16) & 0x7fff;
+    };
+    const int scale = (bd == BitDepth::Bits12) ? 16 : 4;
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const size_t i = (static_cast<size_t>(y) * w + x) * 3;
+            uint16_t r = static_cast<uint16_t>((static_cast<uint32_t>(x) * maxv) / (w - 1));
+            uint16_t g = static_cast<uint16_t>((static_cast<uint32_t>(y) * maxv) / (h - 1));
+            uint16_t b = static_cast<uint16_t>(maxv / 2);
+            if (x >= w / 2) {
+                // Quarter-amplitude checkerboard + light noise: enough
+                // texture/edges to exercise group + ROI paths, but NOT a
+                // full-amplitude checkerboard — at 12-bit that made the
+                // encode alone take >14 min CPU (the Slice 0 hotspot,
+                // tail_magnitude O(limit^2) on max-|q| blocks; Slice 6's
+                // problem, not this test's job — see the Slice 4 report).
+                // Period 8 px (one DCT block): blocks are flat, edges sit
+                // between blocks — a 2 px period made every block
+                // max-frequency and still took >7 min CPU at quarter
+                // amplitude, so it was replaced too.
+                const uint16_t chk = ((x / 8 + y / 8) % 2 == 0) ? (maxv * 3 / 4) : (maxv / 4);
+                const int noise = static_cast<int>(rnd() % 16) - 8;
+                r = static_cast<uint16_t>(std::clamp(static_cast<int>(chk) + noise * scale, 0,
+                                                     static_cast<int>(maxv)));
+                g = static_cast<uint16_t>(std::clamp(static_cast<int>(b) + noise * scale, 0,
+                                                     static_cast<int>(maxv)));
+                b = static_cast<uint16_t>(std::clamp(static_cast<int>(g) + (noise / 2) * scale, 0,
+                                                     static_cast<int>(maxv)));
+            }
+            px[i + 0] = r;
+            px[i + 1] = g;
+            px[i + 2] = b;
+        }
+    }
+    return img;
+}
+
+TEST(GroupRoiTest, DecodeGroupAndRoiIdenticalToFullDecode10And12Bit) {
+    for (BitDepth bd : {BitDepth::Bits10, BitDepth::Bits12}) {
+        EncoderConfig config;
+        config.quality = 75.0f;
+        config.bit_depth = bd;
+        config.tile_size_log2 = 8;  // 256 px tiles -> 3x2 grid on 600x400
+        auto encoded = encode(make_gradient_16bit(600, 400, bd), config);
+        ASSERT_TRUE(encoded.has_value()) << encoded.error().message;
+        auto full = decode(*encoded);
+        ASSERT_TRUE(full.has_value()) << full.error().message;
+        ASSERT_EQ(full->bit_depth(), bd);
+
+        auto groups = list_groups(*encoded);
+        ASSERT_TRUE(groups.has_value());
+        ASSERT_EQ(groups->size(), 6u);
+        for (const auto& g : *groups) {
+            auto tile = decode_group(*encoded, g.group_index);
+            ASSERT_TRUE(tile.has_value()) << tile.error().message;
+            ASSERT_EQ(tile->bit_depth(), bd);
+            expect_images_equal(*tile, crop_image(*full, g.x, g.y, g.w, g.h));
+        }
+
+        // ROI crossing tile boundaries (x=128..428, y=100..300 spans
+        // tiles (0..1, 0..1)); must equal the full decode's crop.
+        auto roi = decode_roi(*encoded, 128, 100, 300, 200);
+        ASSERT_TRUE(roi.has_value()) << roi.error().message;
+        ASSERT_EQ(roi->bit_depth(), bd);
+        expect_images_equal(*roi, crop_image(*full, 128, 100, 300, 200));
+    }
+}
+
 TEST(GroupRoiTest, DecodeGroupOutOfRange) {
     EncoderConfig config;
     config.quality = 75.0f;
