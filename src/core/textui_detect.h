@@ -25,7 +25,7 @@ namespace wk {
 // sharp content only and is fragile under blur (see
 // tools/textui_detector_diag.cpp). All thresholds are calibrated in
 // 8-bit code values; use this only at 8-bit (the encoder writes Haar
-// tiles only at 8-bit, like V13 tilt).
+// tiles only at 8-bit).
 //
 // tile_textui_fraction returns the fraction of the tile's 8x8 blocks
 // classified TextUI (0..1). tile_is_textui is true when ANY 256 px
