@@ -14,7 +14,9 @@
 // limitations under the License.
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -53,6 +55,112 @@ void expect_table_matches_counts(const LossyCoeffTable& table,
         EXPECT_EQ(table.symbol(symbol).freq, expected.symbol(symbol).freq)
             << "symbol " << symbol;
     }
+}
+
+// Same constants as parametric_table.cpp (not exported in its header).
+constexpr uint16_t kReferenceQuantizerScale = 4096;
+constexpr uint16_t kReferenceRatioScale = 255;
+
+// Reference implementation of the PRE-Slice-6 reconstruction (#m3):
+// the O(limit^2) per-magnitude tail recomputation, copied verbatim
+// from parametric_table.cpp at main 087cfdd (only identifiers
+// renamed). It exists ONLY so the test below can prove the O(limit)
+// production path is bit-identical. Never ship this in src/.
+// Magnitude of the fitted geometric tail at magnitude m (m >= 2):
+// rest * (1 - r) * r^(m - 2). Written iteratively to avoid pow(0, 0)
+// and to keep the reconstruction identical on every platform.
+[[nodiscard]] double reference_tail_magnitude(uint32_t rest, double ratio, int magnitude) {
+    double value = static_cast<double>(rest) * (1.0 - ratio);
+    for (int step = 2; step < magnitude; ++step) {
+        value *= ratio;
+        if (value == 0.0) {
+            break;
+        }
+    }
+    return value;
+}
+
+RansTable<RANS_PRECISION_BITS> reconstruct_parametric_m3_reference(const ParametricM3& params, int limit, bool split) {
+    const int num_symbols = split ? limit + 1 : 2 * limit + 1;
+    const double ratio = static_cast<double>(params.r_q) / kReferenceRatioScale;
+    const uint32_t rest = static_cast<uint32_t>(
+        std::max(0, static_cast<int>(kReferenceQuantizerScale) - params.z_q - params.p1_q));
+
+    auto fitted_magnitude = [&](int magnitude) -> double {
+        if (magnitude == 0) {
+            return params.z_q;
+        }
+        if (magnitude == 1) {
+            return limit >= 1 ? params.p1_q : 0.0;
+        }
+        return reference_tail_magnitude(rest, ratio, magnitude);
+    };
+
+    std::vector<uint32_t> counts(static_cast<size_t>(num_symbols), 0);
+    auto count_nonzero = [&]() {
+        uint32_t nonzero = 0;
+        for (uint32_t count : counts) {
+            if (count > 0) {
+                ++nonzero;
+            }
+        }
+        return nonzero;
+    };
+
+    if (split) {
+        for (int magnitude = 0; magnitude <= limit; ++magnitude) {
+            counts[static_cast<size_t>(magnitude)] =
+                static_cast<uint32_t>(std::llround(fitted_magnitude(magnitude)));
+        }
+        // Floor every magnitude up to max_mag to >= 1 so observed
+        // symbols stay covered, stopping at TABLE_SIZE nonzero symbols.
+        uint32_t nonzero = count_nonzero();
+        for (int magnitude = 0;
+             magnitude <= params.max_mag && nonzero < RansTable<RANS_PRECISION_BITS>::TABLE_SIZE;
+             ++magnitude) {
+            if (counts[static_cast<size_t>(magnitude)] == 0) {
+                counts[static_cast<size_t>(magnitude)] = 1;
+                ++nonzero;
+            }
+        }
+    } else {
+        const int offset = limit;
+        for (int magnitude = 0; magnitude <= limit; ++magnitude) {
+            const uint32_t half =
+                static_cast<uint32_t>(std::llround(fitted_magnitude(magnitude) / 2.0));
+            if (magnitude == 0) {
+                counts[static_cast<size_t>(offset)] =
+                    static_cast<uint32_t>(std::llround(fitted_magnitude(0)));
+            } else {
+                counts[static_cast<size_t>(offset - magnitude)] = half;
+                counts[static_cast<size_t>(offset + magnitude)] = half;
+            }
+        }
+        uint32_t nonzero = count_nonzero();
+        if (counts[static_cast<size_t>(offset)] == 0 &&
+            nonzero < RansTable<RANS_PRECISION_BITS>::TABLE_SIZE) {
+            counts[static_cast<size_t>(offset)] = 1;
+            ++nonzero;
+        }
+        for (int magnitude = 1;
+             magnitude <= params.max_mag && nonzero < RansTable<RANS_PRECISION_BITS>::TABLE_SIZE;
+             ++magnitude) {
+            const size_t lower = static_cast<size_t>(offset - magnitude);
+            const size_t upper = static_cast<size_t>(offset + magnitude);
+            if (counts[lower] == 0 && counts[upper] == 0) {
+                if (nonzero + 2 > RansTable<RANS_PRECISION_BITS>::TABLE_SIZE) {
+                    break;
+                }
+                counts[lower] = 1;
+                counts[upper] = 1;
+                nonzero += 2;
+            }
+        }
+    }
+
+    RansTable<RANS_PRECISION_BITS> table;
+    table.build_from_counts(counts.data(), num_symbols);
+    return table;
 }
 
 }  // namespace
@@ -302,4 +410,58 @@ TEST(ParametricTableTest, UnknownEncodingTagIsRejected) {
     EXPECT_FALSE(read_coefficient_table(reader, /*num_symbols=*/32, "unit",
                                         /*limit=*/16, /*split=*/false)
                      .has_value());
+}
+
+TEST(ParametricTableTest, ReconstructSinglePassMatchesReferenceBitIdentical) {
+    // Slice 6 (#m3): the production reconstruction is now a single
+    // O(limit) pass over the geometric tail; this test proves it is
+    // bit-identical to the pre-Slice-6 O(limit^2) reference above
+    // (same fitted doubles -> same counts -> same table) on a grid of
+    // parameters (incl. edge ratios 0/255, rest=0, all-tail, long
+    // max_mag) x limits (16, 1024, 16384 = 12-bit scale) x split.
+    // Contract (enforced by read_parametric_m3_params, which rejects
+    // max_mag > limit, and by fit_parametric_m3, which scans 0..limit):
+    // max_mag <= limit, so each parameter set only runs at limits
+    // that satisfy it. (A grid with max_mag > limit crashes the
+    // reference AND the production identically in the pre-existing
+    // flooring loop — out of contract, unreachable via decode or
+    // encode — so it is not part of this test.)
+    struct Case {
+        ParametricM3 params;
+        std::vector<int> limits;
+    };
+    const std::vector<Case> cases = {
+        {{.z_q = 2458, .p1_q = 1024, .r_q = 108, .max_mag = 5}, {16, 1024, 16384}},
+        {{.z_q = 2048, .p1_q = 1024, .r_q = 0, .max_mag = 4}, {16, 1024, 16384}},
+        {{.z_q = 2048, .p1_q = 1024, .r_q = 255, .max_mag = 4}, {16, 1024, 16384}},
+        {{.z_q = 4096, .p1_q = 0, .r_q = 128, .max_mag = 0}, {16, 1024, 16384}},
+        {{.z_q = 0, .p1_q = 0, .r_q = 200, .max_mag = 100}, {1024, 16384}},
+        {{.z_q = 3277, .p1_q = 614, .r_q = 231, .max_mag = 50}, {1024, 16384}},
+        {{.z_q = 100, .p1_q = 50, .r_q = 250, .max_mag = 5000}, {16384}},
+        {{.z_q = 2048, .p1_q = 1024, .r_q = 128, .max_mag = 5000}, {16384}},
+    };
+    for (const auto& test_case : cases) {
+        const auto& params = test_case.params;
+        for (int limit : test_case.limits) {
+            for (bool split : {true, false}) {
+                const auto production =
+                    reconstruct_parametric_m3(params, limit, split);
+                const auto reference =
+                    reconstruct_parametric_m3_reference(params, limit, split);
+                ASSERT_EQ(production.num_symbols(), reference.num_symbols())
+                    << "z_q=" << params.z_q << " p1_q=" << params.p1_q
+                    << " r_q=" << static_cast<int>(params.r_q)
+                    << " max_mag=" << params.max_mag << " limit=" << limit
+                    << " split=" << split;
+                for (int symbol = 0; symbol < production.num_symbols(); ++symbol) {
+                    EXPECT_EQ(production.symbol(symbol).freq,
+                              reference.symbol(symbol).freq)
+                        << "z_q=" << params.z_q << " p1_q=" << params.p1_q
+                        << " r_q=" << static_cast<int>(params.r_q)
+                        << " max_mag=" << params.max_mag << " limit=" << limit
+                        << " split=" << split << " symbol=" << symbol;
+                }
+            }
+        }
+    }
 }
