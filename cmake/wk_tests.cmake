@@ -103,6 +103,15 @@ if(WK_BUILD_TESTS)
             COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_LIST_DIR}/../tests/cli_bitdepth_test.py
                 $<TARGET_FILE:wkenc> $<TARGET_FILE:wkdec>)
+        # CLI test for --version on every native tool + detailed
+        # colored --verbose (encode/decode): drives the built
+        # binaries on fixtures the script generates itself. #verbose
+        add_test(NAME cli_version_verbose_test
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_LIST_DIR}/../tests/cli_version_verbose_test.py
+                $<TARGET_FILE:wkenc> $<TARGET_FILE:wkdec>
+                $<TARGET_FILE:wkmetric> $<TARGET_FILE:wkmeta-dump>
+                $<TARGET_FILE:wkmeta-edit> $<TARGET_FILE:wkview>)
     else()
         message(STATUS "Python3 not found: source_lists_test skipped")
     endif()

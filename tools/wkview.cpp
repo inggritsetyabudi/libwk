@@ -2248,6 +2248,7 @@ void print_usage() {
         << "  --verify-frames       Headless check: render every frame through the viewer path\n"
         << "                        and print one FNV-1a hash per frame (exit 0 only when all\n"
         << "                        frames decode at the file dimensions)\n"
+        << "  --version             Print version and exit\n"
         << "\nControls (window mode):\n"
         << "  Left/Right or A/D   Previous or next WK file\n"
         << "  Up/Down             Move selection in the file list\n"
@@ -2278,6 +2279,13 @@ int main(int argc, char* argv[]) {
         const std::string_view arg(argv[i]);
         if (arg == "-h" || arg == "--help") {
             print_usage();
+            return 0;
+        }
+        // #verbose: print the single-source version and exit before
+        // any window/display work (wkview used to reject it as an
+        // unknown option).
+        if (arg == "--version") {
+            std::cout << wk::version() << '\n';
             return 0;
         }
         if (arg == "--cli" || arg == "--terminal") {

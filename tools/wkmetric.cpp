@@ -149,7 +149,8 @@ void print_usage() {
         << "  --json      Print metrics as JSON (never colorized)\n"
         << "  --rgb-only  Ignore alpha even if both inputs have it\n"
         << "  --color     Force colored PSNR/SSIM in the text report\n"
-        << "  --no-color  Disable colored PSNR/SSIM in the text report\n";
+        << "  --no-color  Disable colored PSNR/SSIM in the text report\n"
+        << "  --version   Print version\n";
 }
 
 void print_text_report(std::string_view reference_path,
@@ -301,6 +302,9 @@ int main(int argc, char* argv[]) {
             wk::tool::set_log_color(true);
         } else if (arg == "--no-color") {
             wk::tool::set_log_color(false);
+        } else if (arg == "--version") {
+            std::cout << wk::version() << '\n';
+            return 0;
         } else if (arg == "-h" || arg == "--help") {
             print_usage();
             return 0;
