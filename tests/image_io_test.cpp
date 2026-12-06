@@ -14,6 +14,8 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <array>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -847,6 +849,237 @@ TEST(ImageIoTest, LoadAvifFallsBackForJpegNamedAvif) {
     ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
     EXPECT_EQ(loaded->width(), 225u);
     EXPECT_EQ(loaded->height(), 225u);
+}
+
+// --- PNG 16-bit input (Slice 5) ---
+
+namespace {
+
+// Minimal 16-bit PNG writer for fixtures: no filter, zlib stream with
+// stored DEFLATE blocks, so the test needs no compression library and
+// no binary fixture file (snapshot pushes are UTF-8 only). #bitdepth
+uint32_t png16_crc32(const uint8_t* data, size_t size) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < size; ++i) {
+        crc ^= data[i];
+        for (int k = 0; k < 8; ++k) {
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+        }
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+uint32_t png16_adler32(const uint8_t* data, size_t size) {
+    uint32_t a = 1, b = 0;
+    for (size_t i = 0; i < size; ++i) {
+        a = (a + data[i]) % 65521;
+        b = (b + a) % 65521;
+    }
+    return (b << 16) | a;
+}
+
+void png16_be32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>(v >> 24));
+    out.push_back(static_cast<uint8_t>(v >> 16));
+    out.push_back(static_cast<uint8_t>(v >> 8));
+    out.push_back(static_cast<uint8_t>(v));
+}
+
+void png16_be16(std::vector<uint8_t>& out, uint16_t v) {
+    out.push_back(static_cast<uint8_t>(v >> 8));
+    out.push_back(static_cast<uint8_t>(v));
+}
+
+void png16_chunk(std::vector<uint8_t>& out, const char type[4],
+                 const std::vector<uint8_t>& payload) {
+    png16_be32(out, static_cast<uint32_t>(payload.size()));
+    const size_t type_pos = out.size();
+    out.insert(out.end(), type, type + 4);
+    out.insert(out.end(), payload.begin(), payload.end());
+    png16_be32(out, png16_crc32(out.data() + type_pos, 4 + payload.size()));
+}
+
+// Builds a 16-bit PNG (filter 0 on every row) from native uint16
+// samples, row-major, channels per pixel per color_type (0 = gray,
+// 2 = RGB, 6 = RGBA). `samples` are full 16-bit values: the caller
+// decides the packing (left-aligned 12-bit, scaled 12-bit, or
+// arbitrary 16-bit).
+std::vector<uint8_t> encode_png16(uint32_t width, uint32_t height, uint8_t color_type,
+                                  const std::vector<uint16_t>& samples) {
+    const size_t channels = color_type == 0 ? 1 : (color_type == 2 ? 3 : 4);
+    std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    std::vector<uint8_t> ihdr;
+    png16_be32(ihdr, width);
+    png16_be32(ihdr, height);
+    ihdr.push_back(16);         // bit depth
+    ihdr.push_back(color_type);
+    ihdr.push_back(0);          // compression
+    ihdr.push_back(0);          // filter
+    ihdr.push_back(0);          // interlace
+    png16_chunk(png, "IHDR", ihdr);
+
+    // Raw scanlines: filter byte 0 + big-endian uint16 samples.
+    std::vector<uint8_t> raw;
+    for (uint32_t y = 0; y < height; ++y) {
+        raw.push_back(0);
+        for (size_t i = 0; i < static_cast<size_t>(width) * channels; ++i) {
+            png16_be16(raw, samples[static_cast<size_t>(y) * width * channels + i]);
+        }
+    }
+    // zlib stream: 0x78 0x01 header + stored DEFLATE blocks + adler32.
+    std::vector<uint8_t> idat = {0x78, 0x01};
+    size_t offset = 0;
+    while (true) {
+        const size_t chunk = std::min<size_t>(65535, raw.size() - offset);
+        const bool last = (offset + chunk == raw.size());
+        idat.push_back(last ? 0x01 : 0x00);
+        idat.push_back(static_cast<uint8_t>(chunk & 0xFF));
+        idat.push_back(static_cast<uint8_t>((chunk >> 8) & 0xFF));
+        const uint16_t nlen = static_cast<uint16_t>(~static_cast<uint16_t>(chunk));
+        idat.push_back(static_cast<uint8_t>(nlen & 0xFF));
+        idat.push_back(static_cast<uint8_t>((nlen >> 8) & 0xFF));
+        idat.insert(idat.end(), raw.begin() + static_cast<std::ptrdiff_t>(offset),
+                    raw.begin() + static_cast<std::ptrdiff_t>(offset + chunk));
+        offset += chunk;
+        if (last) break;
+    }
+    png16_be32(idat, png16_adler32(raw.data(), raw.size()));
+    png16_chunk(png, "IDAT", idat);
+    png16_chunk(png, "IEND", {});
+    return png;
+}
+
+std::array<uint16_t, 4> pixel_rgba16(const Image& image, uint32_t x, uint32_t y) {
+    // Same byte-wise little-endian read as the existing pixel_rgb16
+    // above (Image stores 16-bit samples native-endian).
+    const auto pixels = image.pixels();
+    const size_t off = (static_cast<size_t>(y) * image.width() + x) * 8u;
+    const auto sample = [&](size_t o) {
+        return static_cast<uint16_t>(pixels[o] | (static_cast<uint16_t>(pixels[o + 1]) << 8));
+    };
+    return {sample(off), sample(off + 2), sample(off + 4), sample(off + 6)};
+}
+
+}  // namespace
+
+TEST(ImageIoTest, LoadPng16LeftAlignedReportsBits12Exact) {
+    // 12-bit values packed left-aligned (v<<4) — the usual way a
+    // 12-bit source is stored in a 16-bit PNG. The loader reports
+    // Bits12 with the top 12 bits, so the values come back exactly.
+    const std::vector<uint16_t> values = {
+        0, 1, 1023, 2048, 4095, 2730, 1365, 17,
+        2047, 1024, 512, 256, 4095, 0, 2048, 1,
+        1023, 1365, 2730, 17, 512, 256, 1024, 2047};
+    std::vector<uint16_t> samples;
+    for (uint16_t v : values) samples.push_back(static_cast<uint16_t>(v << 4));
+    auto path = write_temp_bytes("wk_12bit_left.png", encode_png16(4, 2, 2, samples));
+    auto loaded = io::load_image_file(path.string());
+    remove_temp(path);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+    EXPECT_EQ(loaded->width(), 4u);
+    EXPECT_EQ(loaded->height(), 2u);
+    EXPECT_FALSE(loaded->has_alpha());
+    EXPECT_EQ(loaded->bit_depth(), BitDepth::Bits12);
+    for (uint32_t y = 0; y < 2; ++y) {
+        for (uint32_t x = 0; x < 4; ++x) {
+            const size_t i = (static_cast<size_t>(y) * 4 + x) * 3;
+            EXPECT_EQ(pixel_rgb16(*loaded, x, y),
+                      (std::array<uint16_t, 3>{values[i], values[i + 1], values[i + 2]}));
+        }
+    }
+}
+
+TEST(ImageIoTest, LoadPng16ScaledReportsBits12Exact) {
+    // Same 12-bit values, packed scaled (round(v*65535/4095)) the way
+    // ffmpeg writes 12-bit sources to PNG16 (verified 100% on the
+    // Slice 0 corpus: (png>>4)==ppm for every sample). The >>4
+    // mapping recovers the original 12-bit values exactly here too.
+    const std::vector<uint16_t> values = {
+        0, 1, 1023, 2048, 4095, 2730, 1365, 17,
+        2047, 1024, 512, 256, 4095, 0, 2048, 1,
+        1023, 1365, 2730, 17, 512, 256, 1024, 2047};
+    std::vector<uint16_t> samples;
+    for (uint16_t v : values) {
+        samples.push_back(static_cast<uint16_t>((static_cast<uint32_t>(v) * 65535 + 2047) / 4095));
+    }
+    auto path = write_temp_bytes("wk_12bit_scaled.png", encode_png16(4, 2, 2, samples));
+    auto loaded = io::load_image_file(path.string());
+    remove_temp(path);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+    EXPECT_EQ(loaded->bit_depth(), BitDepth::Bits12);
+    for (uint32_t y = 0; y < 2; ++y) {
+        for (uint32_t x = 0; x < 4; ++x) {
+            const size_t i = (static_cast<size_t>(y) * 4 + x) * 3;
+            EXPECT_EQ(pixel_rgb16(*loaded, x, y),
+                      (std::array<uint16_t, 3>{values[i], values[i + 1], values[i + 2]}));
+        }
+    }
+}
+
+TEST(ImageIoTest, LoadPng16RgbaReportsBits12WithAlpha) {
+    const std::vector<uint16_t> samples = {
+        4095 << 4, 0, 2048 << 4, 0,
+        1 << 4, 1023 << 4, 1365 << 4, 4095 << 4,
+        2730 << 4, 17 << 4, 512 << 4, 2048 << 4,
+        256 << 4, 1024 << 4, 2047 << 4, 1023 << 4};
+    auto path = write_temp_bytes("wk_12bit_rgba.png", encode_png16(2, 2, 6, samples));
+    auto loaded = io::load_image_file(path.string());
+    remove_temp(path);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+    EXPECT_EQ(loaded->bit_depth(), BitDepth::Bits12);
+    EXPECT_TRUE(loaded->has_alpha());
+    EXPECT_EQ(pixel_rgba16(*loaded, 0, 0), (std::array<uint16_t, 4>{4095, 0, 2048, 0}));
+    EXPECT_EQ(pixel_rgba16(*loaded, 1, 0), (std::array<uint16_t, 4>{1, 1023, 1365, 4095}));
+    EXPECT_EQ(pixel_rgba16(*loaded, 0, 1), (std::array<uint16_t, 4>{2730, 17, 512, 2048}));
+    EXPECT_EQ(pixel_rgba16(*loaded, 1, 1), (std::array<uint16_t, 4>{256, 1024, 2047, 1023}));
+}
+
+TEST(ImageIoTest, LoadPng16GrayExpandsToRgb12) {
+    const std::vector<uint16_t> samples = {0 << 4, 2048 << 4, 4095 << 4};
+    auto path = write_temp_bytes("wk_12bit_gray.png", encode_png16(3, 1, 0, samples));
+    auto loaded = io::load_image_file(path.string());
+    remove_temp(path);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+    EXPECT_EQ(loaded->bit_depth(), BitDepth::Bits12);
+    EXPECT_FALSE(loaded->has_alpha());
+    EXPECT_EQ(pixel_rgb16(*loaded, 0, 0), (std::array<uint16_t, 3>{0, 0, 0}));
+    EXPECT_EQ(pixel_rgb16(*loaded, 1, 0), (std::array<uint16_t, 3>{2048, 2048, 2048}));
+    EXPECT_EQ(pixel_rgb16(*loaded, 2, 0), (std::array<uint16_t, 3>{4095, 4095, 4095}));
+}
+
+TEST(ImageIoTest, LoadPng16QuantizesToTop12Bits) {
+    // A genuine 16-bit source has no 12-bit packing: the loader keeps
+    // the top 12 bits (the only honest mapping — the format maxes at
+    // 12-bit). This pins that semantic.
+    const std::vector<uint16_t> samples = {0x1234, 0xABCD, 0xFFFF};
+    auto path = write_temp_bytes("wk_16bit_quant.png", encode_png16(1, 1, 2, samples));
+    auto loaded = io::load_image_file(path.string());
+    remove_temp(path);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+    EXPECT_EQ(loaded->bit_depth(), BitDepth::Bits12);
+    EXPECT_EQ(pixel_rgb16(*loaded, 0, 0), (std::array<uint16_t, 3>{0x123, 0xABC, 0xFFF}));
+}
+
+TEST(ImageIoTest, SavePpm12RoundtripExact) {
+    // save_ppm is wkdec's output path for 10/12-bit: a 12-bit image
+    // written as P6 maxval 4095 must load back bit-exact.
+    Image image(8, 8, BitDepth::Bits12, false);
+    uint16_t* samples = reinterpret_cast<uint16_t*>(image.pixels().data());
+    for (size_t i = 0; i < 8 * 8 * 3; ++i) {
+        samples[i] = static_cast<uint16_t>((i * 131 + 17) % 4096);
+    }
+    auto path = std::filesystem::temp_directory_path() / "wk_12bit.ppm";
+    ASSERT_TRUE(io::save_image_file(path.string(), image).has_value());
+    auto loaded = io::load_image_file(path.string());
+    remove_temp(path);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+    EXPECT_EQ(loaded->width(), 8u);
+    EXPECT_EQ(loaded->height(), 8u);
+    EXPECT_EQ(loaded->bit_depth(), BitDepth::Bits12);
+    const uint16_t* loaded_samples = reinterpret_cast<const uint16_t*>(loaded->pixels().data());
+    for (size_t i = 0; i < 8 * 8 * 3; ++i) {
+        EXPECT_EQ(loaded_samples[i], samples[i]) << "sample " << i;
+    }
 }
 
 // ---- JXL (vendored libjxl 0.13.0, decode-only, native only) ----
