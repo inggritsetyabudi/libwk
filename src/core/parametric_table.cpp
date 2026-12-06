@@ -27,20 +27,6 @@ namespace {
 constexpr uint16_t kQuantizerScale = 4096;
 constexpr uint16_t kRatioScale = 255;
 
-// Magnitude of the fitted geometric tail at magnitude m (m >= 2):
-// rest * (1 - r) * r^(m - 2). Written iteratively to avoid pow(0, 0)
-// and to keep the reconstruction identical on every platform.
-[[nodiscard]] double tail_magnitude(uint32_t rest, double ratio, int magnitude) {
-    double value = static_cast<double>(rest) * (1.0 - ratio);
-    for (int step = 2; step < magnitude; ++step) {
-        value *= ratio;
-        if (value == 0.0) {
-            break;
-        }
-    }
-    return value;
-}
-
 [[nodiscard]] Error invalid_param_error(std::string_view label, std::string message) {
     return Error{ErrorCode::RansError,
                  std::string(label) + " parametric table " + std::move(message)};
@@ -118,15 +104,20 @@ RansTable<RANS_PRECISION_BITS> reconstruct_parametric_m3(const ParametricM3& par
     const uint32_t rest = static_cast<uint32_t>(
         std::max(0, static_cast<int>(kQuantizerScale) - params.z_q - params.p1_q));
 
-    auto fitted_magnitude = [&](int magnitude) -> double {
-        if (magnitude == 0) {
-            return params.z_q;
-        }
-        if (magnitude == 1) {
-            return limit >= 1 ? params.p1_q : 0.0;
-        }
-        return tail_magnitude(rest, ratio, magnitude);
-    };
+    // One O(limit) pass over the geometric tail (#m3): the tail value
+    // at magnitude m is the value at m-1 times ratio — exactly the
+    // multiplications tail_magnitude() did from scratch per magnitude,
+    // in the same order, so the fitted counts are bit-identical.
+    std::vector<double> fitted(static_cast<size_t>(limit) + 1, 0.0);
+    fitted[0] = static_cast<double>(params.z_q);
+    if (limit >= 1) {
+        fitted[1] = static_cast<double>(params.p1_q);
+    }
+    double tail = static_cast<double>(rest) * (1.0 - ratio);
+    for (int magnitude = 2; magnitude <= limit; ++magnitude) {
+        fitted[static_cast<size_t>(magnitude)] = tail;
+        tail *= ratio;
+    }
 
     std::vector<uint32_t> counts(static_cast<size_t>(num_symbols), 0);
     auto count_nonzero = [&]() {
@@ -142,7 +133,7 @@ RansTable<RANS_PRECISION_BITS> reconstruct_parametric_m3(const ParametricM3& par
     if (split) {
         for (int magnitude = 0; magnitude <= limit; ++magnitude) {
             counts[static_cast<size_t>(magnitude)] =
-                static_cast<uint32_t>(std::llround(fitted_magnitude(magnitude)));
+                static_cast<uint32_t>(std::llround(fitted[static_cast<size_t>(magnitude)]));
         }
         // Floor every magnitude up to max_mag to >= 1 so observed
         // symbols stay covered, stopping at TABLE_SIZE nonzero symbols.
@@ -159,10 +150,10 @@ RansTable<RANS_PRECISION_BITS> reconstruct_parametric_m3(const ParametricM3& par
         const int offset = limit;
         for (int magnitude = 0; magnitude <= limit; ++magnitude) {
             const uint32_t half =
-                static_cast<uint32_t>(std::llround(fitted_magnitude(magnitude) / 2.0));
+                static_cast<uint32_t>(std::llround(fitted[static_cast<size_t>(magnitude)] / 2.0));
             if (magnitude == 0) {
                 counts[static_cast<size_t>(offset)] =
-                    static_cast<uint32_t>(std::llround(fitted_magnitude(0)));
+                    static_cast<uint32_t>(std::llround(fitted[0]));
             } else {
                 counts[static_cast<size_t>(offset - magnitude)] = half;
                 counts[static_cast<size_t>(offset + magnitude)] = half;
