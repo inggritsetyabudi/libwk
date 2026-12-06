@@ -448,6 +448,56 @@ Result<Image> load_stb_image(std::string_view path) {
         }
     }
 
+    // A 16-bit source (a 16-bit PNG in practice) loads via stbi_load_16
+    // and is reported as Bits12 with the top 12 bits (>> 4): the format
+    // maxes at 12-bit, and >> 4 recovers the original 12-bit values
+    // exactly for both packings — left-aligned (v<<4) and scaled
+    // (round(v*65535/4095), the way ffmpeg writes 12-bit sources;
+    // verified 100% on the Slice 0 corpus). A genuine 16-bit source
+    // is quantized to its top 12 bits, the only honest mapping.
+    // #bitdepth
+    if (stbi_is_16_bit(file_path.c_str()) != 0) {
+        stbi_us* data16 = stbi_load_16(file_path.c_str(), &width, &height, &channels, 0);
+        if (!data16) {
+            return std::unexpected(Error{ErrorCode::IoError,
+                                         std::string("failed to load image: ") + stbi_failure_reason()});
+        }
+
+        const bool has_alpha16 = (channels == 2 || channels == 4);
+        Image image16(static_cast<uint32_t>(width), static_cast<uint32_t>(height),
+                      BitDepth::Bits12, has_alpha16);
+        const size_t pixel_count16 = static_cast<size_t>(width) * static_cast<size_t>(height);
+        uint16_t* samples16 = reinterpret_cast<uint16_t*>(image16.pixels().data());
+        const auto top12 = [](stbi_us v) { return static_cast<uint16_t>(v >> 4); };
+        switch (channels) {
+            case 1:
+                for (size_t i = 0; i < pixel_count16; ++i) {
+                    const uint16_t v = top12(data16[i]);
+                    samples16[i * 3 + 0] = v;
+                    samples16[i * 3 + 1] = v;
+                    samples16[i * 3 + 2] = v;
+                }
+                break;
+            case 2:
+                for (size_t i = 0; i < pixel_count16; ++i) {
+                    const uint16_t v = top12(data16[i * 2 + 0]);
+                    samples16[i * 4 + 0] = v;
+                    samples16[i * 4 + 1] = v;
+                    samples16[i * 4 + 2] = v;
+                    samples16[i * 4 + 3] = top12(data16[i * 2 + 1]);
+                }
+                break;
+            case 3:
+            case 4:
+                for (size_t i = 0; i < pixel_count16 * static_cast<size_t>(channels); ++i) {
+                    samples16[i] = top12(data16[i]);
+                }
+                break;
+        }
+        stbi_image_free(data16);
+        return image16;
+    }
+
     unsigned char* data = stbi_load(file_path.c_str(), &width, &height, &channels, 0);
     if (!data) {
         return std::unexpected(Error{ErrorCode::IoError,

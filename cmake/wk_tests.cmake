@@ -95,6 +95,14 @@ if(WK_BUILD_TESTS)
         add_test(NAME source_lists_test
             COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_LIST_DIR}/check_source_lists.py)
+        # CLI end-to-end test for Slice 5 (12-bit CLI + PNG 16-bit
+        # input): drives the built wkenc/wkdec binaries on fixtures
+        # the script generates itself, so no binary fixture files
+        # are needed. #bitdepth
+        add_test(NAME cli_bitdepth_test
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_LIST_DIR}/../tests/cli_bitdepth_test.py
+                $<TARGET_FILE:wkenc> $<TARGET_FILE:wkdec>)
     else()
         message(STATUS "Python3 not found: source_lists_test skipped")
     endif()

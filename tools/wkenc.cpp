@@ -53,6 +53,16 @@ wk::Result<uint8_t> parse_tile_size(std::string_view text) {
     return log2;
 }
 
+// Maps a validated --bit-depth flag value (8/10/12; main() rejects
+// anything else) to the encoder's BitDepth. Both the still and the
+// animation paths use it, so the flag means the same thing in both.
+// #bitdepth
+wk::BitDepth bit_depth_from_flag(uint8_t value) {
+    if (value == 10) return wk::BitDepth::Bits10;
+    if (value == 12) return wk::BitDepth::Bits12;
+    return wk::BitDepth::Bits8;
+}
+
 // MaxCLL/MaxFALL in nits: a uint16, so the CLI range is 0..65535
 // (0 = unspecified, the default). Follows the parse_tile_size
 // conventions: stoul with a clean error, never a raw exception.
@@ -168,8 +178,7 @@ void print_usage() {
         << "Options:\n"
         << "  --quality N             Lossy quality 0..100 (default: 75)\n"
         << "  --lossless              Encode losslessly\n"
-        << "  --bit-depth N           Encode bit depth: 8 or 10 (default: input image's bit depth;\n"
-        << "                          12 is API/test-only in v1)\n"
+        << "  --bit-depth N           Encode bit depth: 8, 10 or 12 (default: input image's bit depth)\n"
         << "  --cicp P/T/M            CICP primaries/transfer/matrix, e.g. 9/16/9 for BT.2020/PQ\n"
         << "                          (default: the input file's embedded CICP when present,\n"
         << "                          e.g. AVIF, else 1/1/1)\n"
@@ -333,7 +342,7 @@ int encode_animation_cli(const std::vector<std::string>& frame_paths,
     // not an upscale (the encoder reads samples at the config's
     // depth, so a mismatch would misread the pixels).
     if (bit_depth_flag.has_value()) {
-        const auto flag_depth = *bit_depth_flag == 10 ? wk::BitDepth::Bits10 : wk::BitDepth::Bits8;
+        const auto flag_depth = bit_depth_from_flag(*bit_depth_flag);
         if (flag_depth != first.bit_depth()) {
             wk::tool::log_error("--bit-depth " + std::to_string(*bit_depth_flag) +
                                 " does not match the frame images' bit depth (" +
@@ -496,8 +505,8 @@ int main(int argc, char* argv[]) {
                 std::cerr << "Error: invalid bit depth\n";
                 return 1;
             }
-            if (value != 8 && value != 10) {
-                std::cerr << "Error: --bit-depth accepts 8 or 10 (12 is API/test-only in v1)\n";
+            if (value != 8 && value != 10 && value != 12) {
+                std::cerr << "Error: --bit-depth accepts 8, 10 or 12\n";
                 return 1;
             }
             bit_depth_flag = static_cast<uint8_t>(value);
@@ -759,7 +768,7 @@ int main(int argc, char* argv[]) {
     // not an upscale (the encoder reads samples at the config's
     // depth, so a mismatch would misread the pixels).
     if (bit_depth_flag.has_value()) {
-        const auto flag_depth = *bit_depth_flag == 10 ? wk::BitDepth::Bits10 : wk::BitDepth::Bits8;
+        const auto flag_depth = bit_depth_from_flag(*bit_depth_flag);
         if (flag_depth != image->bit_depth()) {
             wk::tool::log_error("--bit-depth " + std::to_string(*bit_depth_flag) +
                                 " does not match the input image's bit depth (" +
