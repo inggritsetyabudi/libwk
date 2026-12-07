@@ -34,7 +34,8 @@ namespace wk {
 // page), so the whole-tile fraction dilutes it below any threshold
 // that still excludes photos — measured 2026-12-02 on the corpus
 // (6 photos + 6 text/OOC, 256 px granularity): photo sub-tile max
-// 0.1607, text sub-tile min-max 0.1807; at 128 px the two overlap
+// 0.1607, text sub-tile min-max 0.2090 (re-measured 2026-12-07 after
+// the skin-box fix; was 0.1807); at 128 px the two overlap
 // (0.2375 vs 0.2344) and at 512 px/1024 px they overlap too (ember
 // 0.1415 beats ui_dark 0.1106/0.0393). 256 px is the only granularity
 // that separates, and 0.17 sits in the gap.
