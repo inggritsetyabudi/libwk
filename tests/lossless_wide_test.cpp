@@ -445,6 +445,54 @@ TEST(LosslessWideTest, WideAnimationRoundTrip10Bit) {
     ExpectImagesEqual(*dec1, frame1);
 }
 
+TEST(LosslessWideTest, WideAnimationRoundTrip12Bit) {
+    // Mirror of WideAnimationRoundTrip10Bit at 12-bit (#bitdepth
+    // MATANG #1): two full-canvas 12-bit lossless frames; frame 1
+    // shares three of four quadrants with frame 0, so the inter-frame
+    // reuse (REFR) path is exercised as well as the wide tile path.
+    // Values are the 10-bit quadrants scaled x4 (maxv 4095).
+    const uint16_t maxv = WideMaxv(12);
+    auto quad = [&](uint16_t a, uint16_t b, uint16_t c, uint16_t d) {
+        Image img(128, 128, BitDepth::Bits12, true);
+        uint16_t* px = reinterpret_cast<uint16_t*>(img.pixels().data());
+        for (uint32_t y = 0; y < 128; ++y) {
+            for (uint32_t x = 0; x < 128; ++x) {
+                const uint16_t v = (y < 64) ? (x < 64 ? a : b)
+                                            : (x < 64 ? c : d);
+                const size_t i = (static_cast<size_t>(y) * 128 + x) * 4;
+                px[i + 0] = v;
+                px[i + 1] = static_cast<uint16_t>(maxv - v);
+                px[i + 2] = static_cast<uint16_t>(v / 2);
+                px[i + 3] = maxv;
+            }
+        }
+        return img;
+    };
+    Image frame0 = quad(400, 1600, 2800, 4000);
+    Image frame1 = quad(400, 1600, 2800, 148);
+    EncoderConfig config;
+    config.lossless = true;
+    config.bit_depth = BitDepth::Bits12;
+    config.tile_size_log2 = 6;
+    AnimFrameInput f0;
+    f0.image = frame0;
+    f0.delay_ms = 100;
+    AnimFrameInput f1;
+    f1.image = frame1;
+    f1.delay_ms = 100;
+    config.animation.frames = {std::move(f0), std::move(f1)};
+    config.animation.loop_count = 0;
+    config.animation.background_rgba = 0x00000000u;
+    auto encoded = encode_animation(config);
+    ASSERT_TRUE(encoded.has_value()) << encoded.error().message;
+    auto dec0 = decode_frame(*encoded, 0);
+    ASSERT_TRUE(dec0.has_value()) << dec0.error().message;
+    ExpectImagesEqual(*dec0, frame0);
+    auto dec1 = decode_frame(*encoded, 1);
+    ASSERT_TRUE(dec1.has_value()) << dec1.error().message;
+    ExpectImagesEqual(*dec1, frame1);
+}
+
 TEST(LosslessWideTest, WideRoiAndGroupRoundTrip10Bit) {
     // 300x300 10-bit lossless still: ROI and GRUP (group = tile)
     // decodes must be pixel-identical to the same region of the full
