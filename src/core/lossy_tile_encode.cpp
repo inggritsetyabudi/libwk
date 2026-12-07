@@ -20,6 +20,7 @@
 #include "mode_span_rans.h"
 #include "mode_stream.h"
 #include "true_cost_model.h"
+#include <chrono>
 
 namespace wk {
 
@@ -383,6 +384,13 @@ Result<TileEncodeResult> encode_lossy_tile(
         return std::unexpected(Error{ErrorCode::InvalidParameter, "alpha plane missing"});
     }
 
+    // Verbose phase timings (#verbose): three brackets over the tile's
+    // life — analysis (everything before the RDO loops), RDO (the
+    // block loops: predict+transform+quant per candidate, fused by
+    // design), streams (serialization incl. rANS). Four now() calls
+    // per tile; durations are computed only when stats are requested.
+    const auto phase_t0 = std::chrono::steady_clock::now();
+
     int16_t max_val = static_cast<int16_t>((1 << bit_depth) - 1);
 
     uint32_t x0 = tile_x * tile_size;
@@ -671,6 +679,7 @@ Result<TileEncodeResult> encode_lossy_tile(
         }
     }
     };
+    const auto phase_t1 = std::chrono::steady_clock::now();
     encode_luma_pass(nullptr);
 
     const int16_t chroma_mid = static_cast<int16_t>((static_cast<int>(max_val) + 1) / 2);
@@ -1150,6 +1159,7 @@ Result<TileEncodeResult> encode_lossy_tile(
         }
     }
 
+    const auto phase_t2 = std::chrono::steady_clock::now();
     ByteWriter tile_writer;
 
     // TileStats checkpoints (Phase 1 diagnostic): record the writer size
@@ -1980,6 +1990,9 @@ Result<TileEncodeResult> encode_lossy_tile(
     // V7 scale streams, measured as writer-size deltas.
     size_t layout_bytes = 0;
     size_t v7_scale_bytes = 0;
+    // #verbose: the tag actually written, for the verbose report (the
+    // stats sink reads it at the end of this function).
+    uint32_t written_layout_tag = 0;
     if (use_merged_rans_streams || use_tilted_tables) {
         // Layout V13: like V12, plus each coefficient payload's
         // magnitude tables are tilted by prefix energy (SPEC
@@ -1993,6 +2006,10 @@ Result<TileEncodeResult> encode_lossy_tile(
                                                             : kLossyTileLayoutTagV14)
                                        : (use_tilted_tables ? kLossyTileLayoutTagV13
                                                             : kLossyTileLayoutTagV12));
+        written_layout_tag = use_haar ? (use_tilted_tables ? kLossyTileLayoutTagV15
+                                                           : kLossyTileLayoutTagV14)
+                                      : (use_tilted_tables ? kLossyTileLayoutTagV13
+                                                           : kLossyTileLayoutTagV12);
         tile_writer.write_u8(syntax_flags);
         layout_bytes = block_dims_bytes + mark_bytes();
         write_quant_scale_stream(tile_writer, y_blocks);
@@ -2011,6 +2028,7 @@ Result<TileEncodeResult> encode_lossy_tile(
         // always written (it may be empty, count 0) so the decoder
         // always reads it in V10/V11, keeping the layout fixed.
         tile_writer.write_u32(write_v11 ? kLossyTileLayoutTagV11 : kLossyTileLayoutTagV10);
+        written_layout_tag = write_v11 ? kLossyTileLayoutTagV11 : kLossyTileLayoutTagV10;
         tile_writer.write_u8(syntax_flags);
         layout_bytes = block_dims_bytes + mark_bytes();
         write_quant_scale_stream(tile_writer, y_blocks);
@@ -2028,6 +2046,7 @@ Result<TileEncodeResult> encode_lossy_tile(
         // because they only carry the seed boost, never the
         // superblock-driven scales.
         tile_writer.write_u32(kLossyTileLayoutTagV9);
+        written_layout_tag = kLossyTileLayoutTagV9;
         tile_writer.write_u8(syntax_flags);
         layout_bytes = block_dims_bytes + mark_bytes();
         write_quant_scale_stream(tile_writer, y_blocks);
@@ -2042,6 +2061,7 @@ Result<TileEncodeResult> encode_lossy_tile(
         // spans are rANS-coded. The scale streams are written even when
         // use_v7 is false; they are empty (count 0) then.
         tile_writer.write_u32(kLossyTileLayoutTagV8);
+        written_layout_tag = kLossyTileLayoutTagV8;
         tile_writer.write_u8(syntax_flags);
         layout_bytes = block_dims_bytes + mark_bytes();
         write_quant_scale_stream(tile_writer, y_blocks);
@@ -2049,6 +2069,7 @@ Result<TileEncodeResult> encode_lossy_tile(
         v7_scale_bytes = mark_bytes();
     } else if (use_v7) {
         tile_writer.write_u32(kLossyTileLayoutTagV7);
+        written_layout_tag = kLossyTileLayoutTagV7;
         tile_writer.write_u8(syntax_flags);
         layout_bytes = block_dims_bytes + mark_bytes();
         write_quant_scale_stream(tile_writer, y_blocks);
@@ -2058,13 +2079,16 @@ Result<TileEncodeResult> encode_lossy_tile(
         use_coefficient_table_bank || use_elide_single_symbol_streams ||
         use_coefficient_significance_maps || use_adaptive_coefficient_signs) {
         tile_writer.write_u32(kLossyTileLayoutTagV6);
+        written_layout_tag = kLossyTileLayoutTagV6;
         tile_writer.write_u8(syntax_flags);
         layout_bytes = block_dims_bytes + mark_bytes();
     } else if (use_plane_max_coeff_spans) {
         tile_writer.write_u32(kLossyTileLayoutTagV5);
+        written_layout_tag = kLossyTileLayoutTagV5;
         layout_bytes = block_dims_bytes + mark_bytes();
     } else {
         tile_writer.write_u32(kLossyTileLayoutTagV4);
+        written_layout_tag = kLossyTileLayoutTagV4;
         layout_bytes = block_dims_bytes + mark_bytes();
     }
 
@@ -2153,6 +2177,7 @@ Result<TileEncodeResult> encode_lossy_tile(
     result.is_v14 = use_haar && use_merged_rans_streams && !use_tilted_tables;
     result.is_v15 = use_haar && use_tilted_tables;
     result.compressed = tile_writer.finish();
+    const auto phase_t3 = std::chrono::steady_clock::now();
     result.quality_score = score;
     if (stats != nullptr) {
         // Coefficient-payload split (tables vs coded data): re-encode the
@@ -2245,6 +2270,19 @@ Result<TileEncodeResult> encode_lossy_tile(
         stats->y_sign_bytes = y_stats.sign_bytes;
         stats->chroma_sign_bytes = chroma_stats.sign_bytes;
         stats->total_bytes = result.compressed.size();
+        // #verbose: layout, symbol counts, quant-table fingerprint,
+        // and phase timings for the verbose report (see TileStats).
+        stats->layout_tag = written_layout_tag;
+        stats->mode_symbol_count = y_blocks.size() + cb_blocks.size();
+        stats->span_symbol_count = y_spans.size() + chroma_spans.size();
+        stats->quant_y_dc_step = quant_y.step(0);
+        stats->quant_c_dc_step = quant_c.step(0);
+        stats->analysis_ms =
+            std::chrono::duration<double, std::milli>(phase_t1 - phase_t0).count();
+        stats->rdo_ms =
+            std::chrono::duration<double, std::milli>(phase_t2 - phase_t1).count();
+        stats->stream_ms =
+            std::chrono::duration<double, std::milli>(phase_t3 - phase_t2).count();
         result.stats = *stats;
     }
     return result;

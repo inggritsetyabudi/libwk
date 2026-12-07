@@ -13,23 +13,33 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <wk/wk.hpp>
 #include <wk/wkmeta.hpp>
 #include "../src/core/common.h"
 #include "../src/core/container.h"
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <string>
 #include <vector>
 
 int main(int argc, char* argv[]) {
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: wkmeta-dump <input.wk>\n");
+        std::fprintf(stderr, "Usage: wkmeta-dump [--version] <input.wk>\n");
         return 1;
     }
 
     if (std::strcmp(argv[1], "-h") == 0 || std::strcmp(argv[1], "--help") == 0) {
-        std::fprintf(stderr, "Usage: wkmeta-dump <input.wk>\n");
+        std::fprintf(stderr, "Usage: wkmeta-dump [--version] <input.wk>\n");
+        return 0;
+    }
+
+    // #verbose: --version prints the single-source version and exits
+    // before argv[1] is treated as an input file (it used to be
+    // misread as a filename: "Error: cannot open --version").
+    if (std::strcmp(argv[1], "--version") == 0) {
+        std::cout << wk::version() << '\n';
         return 0;
     }
 

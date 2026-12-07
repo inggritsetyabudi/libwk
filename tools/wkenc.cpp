@@ -17,9 +17,11 @@
 #include "../src/core/exif_import.h"
 #include "../src/core/image_io.h"
 #include "../src/core/metrics.h"
+#include <chrono>
 #include <filesystem>
 #include "tool_common.h"
 #include "tool_log.h"
+#include "tool_verbose.h"
 
 namespace {
 
@@ -298,6 +300,106 @@ void print_coeff_stats(const wk::EncodeStats& stats) {
 }
 
 
+// Verbose encode report (#verbose): one line per tile — layout, byte
+// split, symbol counts, quant-table fingerprint, per-phase timings —
+// plus a totals line. Printed only with -v/--verbose, to stderr
+// (stdout stays clean); the encode itself is unchanged:
+// encode_with_stats returns the same bytes as encode().
+// Lossless has no TileStats, so it falls back to the container tile
+// listing (layout -> transform flags) shared with the animation path.
+void print_verbose_encode_report(const wk::EncodeStats& stats,
+                                 const wk::Image& image,
+                                 const wk::EncoderConfig& config,
+                                 std::span<const uint8_t> output_bytes,
+                                 double encode_ms) {
+    const bool color = wk::tool::log_color_enabled();
+    const std::string tag_cyan = "\033[1;36m";
+    const std::string num_green = "\033[1;32m";
+
+    auto parsed = wk::parse_container(output_bytes);
+    const uint32_t tile_size = parsed ? parsed->header.tile_size() : 0;
+    const uint32_t tiles_x = parsed ? parsed->header.tiles_x() : 0;
+    const uint32_t tiles_y = parsed ? parsed->header.tiles_y() : 0;
+    const double raw_bytes = static_cast<double>(image.pixels().size());
+    const double ratio = output_bytes.empty() ? 0.0 : raw_bytes / static_cast<double>(output_bytes.size());
+    char ratio_buf[32];
+    std::snprintf(ratio_buf, sizeof(ratio_buf), "%.2f", ratio);
+
+    std::cerr << "verbose encode: " << image.width() << "x" << image.height() << ", "
+              << (config.lossless ? "lossless" : "lossy")
+              << (config.lossless ? "" : " q" + std::to_string(static_cast<int>(config.quality)))
+              << ", " << static_cast<unsigned>(config.bit_depth) << "-bit"
+              << ", CICP " << static_cast<unsigned>(config.cicp.primaries) << "/"
+              << static_cast<unsigned>(config.cicp.transfer) << "/"
+              << static_cast<unsigned>(config.cicp.matrix);
+    if (parsed) {
+        std::cerr << ", " << parsed->header.tile_count() << " tiles ("
+                  << tiles_x << "x" << tiles_y << " @ " << tile_size << "px)";
+    }
+    std::cerr << '\n';
+
+    if (stats.tiles.empty()) {
+        // Lossless (or any path without TileStats): container listing.
+        wk::tool::print_verbose_tiles(output_bytes, config.lossless);
+        std::cerr << "verbose totals: file " << output_bytes.size() << " B, ratio "
+                  << ratio_buf << "x, encode " << encode_ms << " ms\n";
+        return;
+    }
+
+    size_t tiles_total = 0;
+    double analysis_sum = 0, rdo_sum = 0, stream_sum = 0;
+    for (const auto& t : stats.tiles) {
+        tiles_total += t.total_bytes;
+        analysis_sum += t.analysis_ms;
+        rdo_sum += t.rdo_ms;
+        stream_sum += t.stream_ms;
+    }
+    const size_t overhead = output_bytes.size() > tiles_total
+                                ? output_bytes.size() - tiles_total : 0;
+    for (size_t i = 0; i < stats.tiles.size(); ++i) {
+        const auto& t = stats.tiles[i];
+        const uint32_t tx = tiles_x == 0 ? 0 : static_cast<uint32_t>(i % tiles_x);
+        const uint32_t ty = tiles_x == 0 ? 0 : static_cast<uint32_t>(i / tiles_x);
+        const uint32_t tw = tile_size == 0 ? 0
+            : std::min(tile_size, image.width() - tx * tile_size);
+        const uint32_t th = tile_size == 0 ? 0
+            : std::min(tile_size, image.height() - ty * tile_size);
+        // rANS-coded stream bytes: coefficient streams always are;
+        // mode/span streams join them from layout V8 (rANS modes and
+        // spans); older layouts pack modes/spans raw.
+        size_t rans_bytes = t.y_coeff_stream_bytes + t.chroma_coeff_stream_bytes +
+                            t.alpha_coeff_stream_bytes;
+        if (t.layout_tag >= wk::kLossyTileLayoutTagV8) {
+            rans_bytes += t.mode_bytes + t.span_bytes;
+        }
+        const double share = tiles_total == 0 ? 0.0
+            : 100.0 * static_cast<double>(t.total_bytes) / tiles_total;
+        char share_buf[16];
+        std::snprintf(share_buf, sizeof(share_buf), "%.1f", share);
+        std::cerr << "tile " << i << " (" << tx << "," << ty << ") " << tw << "x" << th
+                  << ": layout " << wk::tool::colorize(wk::tool::lossy_layout_name(t.layout_tag), tag_cyan.c_str(), color)
+                  << " | " << t.total_bytes << " B (" << share_buf << "%)"
+                  << " | quant " << t.quant_table_bytes << " B (Y[0]=" << t.quant_y_dc_step
+                  << " C[0]=" << t.quant_c_dc_step << ")"
+                  << " | modes " << t.mode_bytes << " B (" << t.mode_symbol_count << " symbols)"
+                  << " | spans " << t.span_bytes << " B (" << t.span_symbol_count << " symbols)"
+                  << " | coeff Y tbl " << t.y_coeff_table_bytes << "/stream "
+                  << t.y_coeff_stream_bytes << "/flag " << t.y_coeff_flag_bytes
+                  << " B, C tbl " << t.chroma_coeff_table_bytes << "/stream "
+                  << t.chroma_coeff_stream_bytes << "/flag " << t.chroma_coeff_flag_bytes << " B"
+                  << " | rANS streams " << rans_bytes << " B"
+                  << " | analysis " << t.analysis_ms << " ms, RDO " << t.rdo_ms
+                  << " ms, streams " << t.stream_ms << " ms\n";
+    }
+    std::cerr << "verbose totals: tiles " << tiles_total << " B, container overhead "
+              << overhead << " B, file "
+              << wk::tool::colorize(std::to_string(output_bytes.size()), num_green.c_str(), color)
+              << " B, ratio " << ratio_buf << "x, encode " << encode_ms
+              << " ms (analysis " << analysis_sum << " ms + RDO " << rdo_sum
+              << " ms + streams " << stream_sum << " ms summed over tiles)\n";
+}
+
+
 // Animation CLI path (Fase 9 Slice 3): load the frame files, build
 // config.animation (full-canvas frames, OVER blend, keep disposal,
 // uniform delay), encode, and write the .wk. All frames must share
@@ -307,7 +409,8 @@ int encode_animation_cli(const std::vector<std::string>& frame_paths,
                          uint16_t loop_count, uint16_t delay_ms, uint32_t background_rgba,
                          bool metrics, bool tile_stats, const std::string& exif_source_path,
                          const std::string& icc_source_path, const std::string& prov_source_path,
-                         std::optional<uint8_t> bit_depth_flag, std::optional<wk::CICP> cicp_flag) {
+                         std::optional<uint8_t> bit_depth_flag, std::optional<wk::CICP> cicp_flag,
+                         bool verbose) {
     if (tile_stats) {
         wk::tool::log_warn("tile stats are not supported for animation; ignoring --tile-stats");
     }
@@ -401,7 +504,11 @@ int encode_animation_cli(const std::vector<std::string>& frame_paths,
                         ", loop " + std::to_string(loop_count) +
                         ", delay " + std::to_string(delay_ms) + " ms");
 
+    // #verbose: time the animation encode for the totals line below.
+    const auto anim_encode_start = std::chrono::steady_clock::now();
     auto encoded = wk::encode_animation(config);
+    const double anim_encode_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - anim_encode_start).count();
     if (!encoded) {
         wk::tool::log_error("encode failed: " + encoded.error().message);
         return 1;
@@ -427,6 +534,19 @@ int encode_animation_cli(const std::vector<std::string>& frame_paths,
     if (!output) {
         wk::tool::log_error("failed to write output file " + output_path);
         return 1;
+    }
+
+    if (verbose) {
+        // No TileStats on the animation path, so the report is the
+        // container tile listing (layout/flags + sizes); per-stage
+        // timings stay a still-only feature.
+        wk::tool::log_debug("verbose encode: " + std::to_string(frames.size()) +
+                            " frames, " + std::to_string(first_w) + "x" +
+                            std::to_string(first_h) + ", " +
+                            (config.lossless ? "lossless" : "lossy"));
+        wk::tool::print_verbose_tiles(output_bytes, config.lossless);
+        std::cerr << "verbose totals: file " << output_bytes.size()
+                  << " B, encode " << anim_encode_ms << " ms\n";
     }
 
     wk::tool::log_ok("encoded " + std::to_string(config.animation.frames.size()) + " frames -> " +
@@ -467,6 +587,7 @@ int main(int argc, char* argv[]) {
     bool tile_stats = false;
     bool coeff_stats = false;
     bool metrics = false;
+    bool verbose = false;
     // Animation flags (Fase 9 Slice 3): uniform delay for all frames,
     // loop count, and the canvas background. #anim #fase9
     uint16_t anim_loop_count = 0;
@@ -711,8 +832,10 @@ int main(int argc, char* argv[]) {
             anim_background_rgba = static_cast<uint32_t>(std::stoul(text, nullptr, 16));
         } else if (arg == "-v" || arg == "--verbose") {
             wk::tool::set_log_level(wk::tool::LogLevel::Debug);
+            verbose = true;
         } else if (arg == "-q" || arg == "--quiet") {
             wk::tool::set_log_level(wk::tool::LogLevel::Warn);
+            verbose = false;
         } else if (arg == "--color") {
             wk::tool::set_log_color(true);
         } else if (arg == "--no-color") {
@@ -752,7 +875,7 @@ int main(int argc, char* argv[]) {
         return encode_animation_cli(positional, output_path, config, anim_loop_count,
                                     anim_delay_ms, anim_background_rgba, metrics,
                                     tile_stats, exif_source_path, icc_source_path,
-                                    prov_source_path, bit_depth_flag, cicp_flag);
+                                    prov_source_path, bit_depth_flag, cicp_flag, verbose);
     }
 
     auto image = wk::io::load_image_file(input_path);
@@ -817,16 +940,21 @@ int main(int argc, char* argv[]) {
                         ", CCLM " + (config.use_cclm ? "on" : "off"));
 
     std::vector<uint8_t> output_bytes;
-    if (tile_stats) {
-        wk::EncodeStats stats;
+    wk::EncodeStats stats;
+    // #verbose: -v collects EncodeStats (same bytes as encode() — the
+    // stats re-encode only measures the payload split) and times the call.
+    const auto encode_start = std::chrono::steady_clock::now();
+    if (tile_stats || verbose) {
         auto encoded = wk::encode_with_stats(*image, config, stats);
         if (!encoded) {
             wk::tool::log_error("encode failed: " + encoded.error().message);
             return 1;
         }
         output_bytes = std::move(*encoded);
-        print_tile_stats(stats);
-        if (coeff_stats) print_coeff_stats(stats);
+        if (tile_stats) {
+            print_tile_stats(stats);
+            if (coeff_stats) print_coeff_stats(stats);
+        }
     } else {
         auto encoded = wk::encode(*image, config);
         if (!encoded) {
@@ -835,6 +963,8 @@ int main(int argc, char* argv[]) {
         }
         output_bytes = std::move(*encoded);
     }
+    const double encode_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - encode_start).count();
     wk::tool::log_debug("encoded to " + std::to_string(output_bytes.size()) + " B in memory");
 
     if (!exif_source_path.empty()) {
@@ -855,6 +985,10 @@ int main(int argc, char* argv[]) {
     if (!output) {
         wk::tool::log_error("failed to write output file " + output_path);
         return 1;
+    }
+
+    if (verbose) {
+        print_verbose_encode_report(stats, *image, config, output_bytes, encode_ms);
     }
 
     const double raw_bytes = static_cast<double>(image->pixels().size());

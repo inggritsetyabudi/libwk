@@ -285,6 +285,18 @@ namespace wk
     // data) is measured by re-encoding the final payloads with the
     // winning config, so it stays correct no matter which candidate
     // the encoder's size race picks.
+    //
+    // The verbose fields (layout_tag, symbol counts, quant DC steps,
+    // phase timings) are the same tile's story in words: which layout
+    // the size race picked, how many mode/span symbols the streams
+    // carry, which quant table (the DC steps are its fingerprint —
+    // tables are written inline per tile, so the steps ARE the id),
+    // and where the time went. The RDO phase fuses predict, transform,
+    // and quant per candidate mode by design (each candidate is scored
+    // by predicting, transforming, and quantizing), so the honest split
+    // is analysis / RDO / streams, not a per-call split of the fused
+    // loop. Filled only when the caller passes a stats sink, like the
+    // byte fields. #verbose
     struct TileStats
     {
         size_t quant_table_bytes = 0;
@@ -309,6 +321,19 @@ namespace wk
         std::array<size_t, 64> chroma_position_stream_bytes{};
         size_t y_sign_bytes = 0;      // packed sign bits, luma
         size_t chroma_sign_bytes = 0; // packed sign bits, chroma
+        // Verbose detail (see the struct comment): the layout tag the
+        // size race wrote (kLossyTileLayoutTagV4..V15; 0 = unset), the
+        // mode/span symbol counts behind mode_bytes/span_bytes (luma +
+        // chroma; alpha's small streams stay in total_bytes), the quant
+        // table's DC steps, and the per-phase encode time in ms.
+        uint32_t layout_tag = 0;
+        size_t mode_symbol_count = 0;
+        size_t span_symbol_count = 0;
+        uint16_t quant_y_dc_step = 0;
+        uint16_t quant_c_dc_step = 0;
+        double analysis_ms = 0;  // tile analysis + quant setup, before RDO
+        double rdo_ms = 0;       // block RDO: predict+transform+quant
+        double stream_ms = 0;    // stream serialization incl. rANS
     };
 
     struct EncodeStats

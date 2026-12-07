@@ -21,6 +21,7 @@
 #include "../src/core/metrics.h"
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -31,6 +32,7 @@
 #include <vector>
 #include "tool_common.h"
 #include "tool_log.h"
+#include "tool_verbose.h"
 
 namespace {
 
@@ -103,6 +105,10 @@ int main(int argc, char* argv[]) {
     std::optional<uint32_t> frame_index;
     std::optional<std::array<uint32_t, 4>> crop_rect;
     bool info_only = false;
+    bool verbose = false;
+    double load_ms = 0;
+    double info_ms = 0;
+    double decode_ms = 0;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -166,8 +172,10 @@ int main(int argc, char* argv[]) {
             metrics_path = argv[++i];
         } else if (arg == "-v" || arg == "--verbose") {
             wk::tool::set_log_level(wk::tool::LogLevel::Debug);
+            verbose = true;
         } else if (arg == "-q" || arg == "--quiet") {
             wk::tool::set_log_level(wk::tool::LogLevel::Warn);
+            verbose = false;
         } else if (arg == "--color") {
             wk::tool::set_log_color(true);
         } else if (arg == "--no-color") {
@@ -197,7 +205,11 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    // #verbose: time each stage for the verbose totals line.
+    const auto load_start = std::chrono::steady_clock::now();
     auto input_bytes = wk::tool::read_file_bytes(input_path);
+    load_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - load_start).count();
     if (!input_bytes) {
         wk::tool::log_error(input_bytes.error().message + ": " + input_path);
         return 1;
@@ -223,13 +235,23 @@ int main(int argc, char* argv[]) {
         wk::tool::log_info("exported metadata to " + metadata_path);
     }
 
+    const auto info_start = std::chrono::steady_clock::now();
     auto info = wk::get_info(*input_bytes);
+    info_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - info_start).count();
     if (!info) {
         wk::tool::log_error("failed to read image info: " + info.error().message);
         return 1;
     }
     if (info_only) {
         print_info(*info);
+        if (verbose) {
+            // #verbose: chunk list + tiles even without a decode.
+            wk::tool::print_verbose_chunks(*input_bytes);
+            wk::tool::print_verbose_tiles(*input_bytes, info->is_lossless);
+            wk::tool::log_debug("verbose totals: load " + std::to_string(load_ms) +
+                                " ms, info " + std::to_string(info_ms) + " ms");
+        }
         return 0;
     }
     wk::tool::log_debug(std::string("container: ") + std::to_string(info->width) + "x" +
@@ -254,6 +276,7 @@ int main(int argc, char* argv[]) {
         wk::tool::log_info("animated file with " + std::to_string(info->frame_count) +
                            " frames; decoded frame 0 (use --frame N for another frame)");
     }
+    const auto decode_start = std::chrono::steady_clock::now();
     wk::Result<wk::Image> image = crop_rect.has_value()
                                       ? wk::decode_roi(*input_bytes, (*crop_rect)[0],
                                                        (*crop_rect)[1], (*crop_rect)[2],
@@ -262,6 +285,8 @@ int main(int argc, char* argv[]) {
                                       : (frame_index.has_value()
                                              ? wk::decode_frame(*input_bytes, *frame_index)
                                              : wk::decode(*input_bytes));
+    decode_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - decode_start).count();
     if (!image) {
         wk::tool::log_error("decode failed: " + image.error().message);
         return 1;
@@ -271,6 +296,30 @@ int main(int argc, char* argv[]) {
     if (!save_result) {
         wk::tool::log_error("failed to write output image: " + save_result.error().message);
         return 1;
+    }
+
+    if (verbose) {
+        // #verbose: chunk list, header summary, per-tile layout, and
+        // per-stage timings. The chunk scan is a display-only re-read
+        // of the framing; validation already ran in get_info/decode.
+        wk::tool::log_debug("verbose decode: " + input_path + " (" +
+                            std::to_string(input_bytes->size()) + " B), " +
+                            std::to_string(info->width) + "x" +
+                            std::to_string(info->height) + ", " +
+                            (info->is_lossless ? "lossless" : "lossy") + ", " +
+                            std::to_string(static_cast<unsigned>(info->bit_depth)) + "-bit" +
+                            ", CICP " + std::to_string(info->cicp.primaries) + "/" +
+                            std::to_string(info->cicp.transfer) + "/" +
+                            std::to_string(info->cicp.matrix) + ", tile " +
+                            std::to_string(info->tile_size) + "px" +
+                            (info->is_animated ? ", " + std::to_string(info->frame_count) + " frames" : "") +
+                            (info->has_wkmeta ? ", WKMETA" : "") +
+                            (info->is_hdr ? ", HDR" : ""));
+        wk::tool::print_verbose_chunks(*input_bytes);
+        wk::tool::print_verbose_tiles(*input_bytes, info->is_lossless);
+        wk::tool::log_debug("verbose totals: load " + std::to_string(load_ms) +
+                            " ms, info " + std::to_string(info_ms) +
+                            " ms, decode " + std::to_string(decode_ms) + " ms");
     }
 
     wk::tool::log_ok("decoded " + input_path + " -> " + output_path + " (" +
