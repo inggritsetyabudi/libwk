@@ -30,6 +30,40 @@ import zlib
 
 W, H = 48, 32  # still fixtures; lossy case uses 16x16 (see note above)
 
+# Subprocess timeout (seconds). Release keeps the original 900 s budget.
+# An ASan-instrumented binary (-O0 + instrumentation) runs the 12-bit M3
+# fit far slower: the same 16x16 lossy encode that takes ~413 s wall in
+# Release had not finished at 1.115 s CPU under ASan, so the Release budget
+# cannot apply there. The ASan budget (10.800 s = 3 h) is ~12x Release:
+# sibling tests slow down ~10x under ASan here (animation_encoder_reuse:
+# 600 s Release -> 5.888 s ASan), plus margin for host contention.
+# The timeout depends only on the binary actually run, so a Release build
+# never gets the loose budget and an ASan build never gets the tight one.
+SUBPROCESS_TIMEOUT = 900
+ASAN_SUBPROCESS_TIMEOUT = 10800
+
+_asan_cache = {}
+
+
+def _is_asan_binary(exe):
+    """True if exe is an AddressSanitizer-instrumented binary.
+
+    Detected from the binary itself (DT_NEEDED libasan), not from the
+    build directory or an env var, so it works wherever the binary lives.
+    A statically-linked ASan binary would not show libasan in ldd and
+    falls back to the Release budget (safe: it fails loudly, never loose).
+    """
+    if exe in _asan_cache:
+        return _asan_cache[exe]
+    try:
+        out = subprocess.run(["ldd", exe], capture_output=True, text=True,
+                             timeout=30).stdout
+        is_asan = "libasan" in out
+    except Exception:
+        is_asan = False
+    _asan_cache[exe] = is_asan
+    return is_asan
+
 
 def ppm12_values(w, h, seed=0):
     """Deterministic 12-bit RGB values: gradient + edges + extremes."""
@@ -108,8 +142,10 @@ def read_ppm12(path):
 
 
 def run(exe, args):
+    timeout = (ASAN_SUBPROCESS_TIMEOUT if _is_asan_binary(exe)
+               else SUBPROCESS_TIMEOUT)
     p = subprocess.run([exe] + args, capture_output=True, text=True,
-                       timeout=900)
+                       timeout=timeout)
     return p.returncode, p.stdout + p.stderr
 
 
