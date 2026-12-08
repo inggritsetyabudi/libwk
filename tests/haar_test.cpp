@@ -226,6 +226,61 @@ TEST(TextUIDetectTest, SparseBarsAreNotText) {
     EXPECT_FALSE(tile_is_textui(y.data(), cb.data(), cr.data(), w, h, 0, 0, w, h));
 }
 
+// #skinbox: skin-box regression. A sharp luma step (50 -> 200) through
+// a block whose chroma sits in the skin box must be vetoed as skin, so
+// it never counts as TextUI; the same step through sky-blue chroma
+// (Cb high, Cr low) must NOT be vetoed. The old (swapped) box did the
+// exact opposite on both, so these tests fail on the old code.
+void fill_skin_step(std::vector<int16_t>& y, std::vector<int16_t>& cb,
+                    std::vector<int16_t>& cr, uint32_t w, uint32_t h, int16_t cb0,
+                    int16_t cb1, int16_t cr0, int16_t cr1) {
+    y.assign(w * h, 0);
+    cb.assign(w * h, 0);
+    cr.assign(w * h, 0);
+    for (uint32_t yy = 0; yy < h; ++yy) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const size_t i = yy * w + x;
+            y[i] = (x % 8 < 4) ? 50 : 200;
+            const bool alt = ((yy + x) % 2 == 0);
+            cb[i] = alt ? cb0 : cb1;
+            cr[i] = alt ? cr0 : cr1;
+        }
+    }
+}
+
+TEST(TextUIDetectTest, SkinBlockWithSharpStepIsVetoed) {
+    // Beige skin fixture chroma (brief §4: Cb ~110 / Cr ~147): means
+    // inside the empirical skin box, hue atan2(Cb-128, Cr-128) ~ -43
+    // deg, chroma std 3. The sharp step would trip the TextUI rule,
+    // so only the skin veto keeps the fraction at 0.
+    std::vector<int16_t> y, cb, cr;
+    fill_skin_step(y, cb, cr, 16, 16, 107, 113, 144, 150);
+    EXPECT_EQ(tile_textui_fraction(y.data(), cb.data(), cr.data(), 16, 16, 0, 0, 16, 16),
+              0.0);
+    EXPECT_FALSE(tile_is_textui(y.data(), cb.data(), cr.data(), 16, 16, 0, 0, 16, 16));
+}
+
+TEST(TextUIDetectTest, BlueBlockWithSharpStepIsNotVetoed) {
+    // Sky blue (Cb ~156 / Cr ~111): the OLD swapped box vetoed this
+    // as "skin". The corrected box must not veto it, so the sharp
+    // step counts as TextUI in every block.
+    std::vector<int16_t> y, cb, cr;
+    fill_skin_step(y, cb, cr, 16, 16, 153, 159, 108, 114);
+    EXPECT_GT(tile_textui_fraction(y.data(), cb.data(), cr.data(), 16, 16, 0, 0, 16, 16),
+              0.9);
+    EXPECT_TRUE(tile_is_textui(y.data(), cb.data(), cr.data(), 16, 16, 0, 0, 16, 16));
+}
+
+TEST(TextUIDetectTest, SkinVetoNeedsOnlyOneChromaStd) {
+    // Uniformity gate is OR, like control_field: Cb std 3 alone
+    // vetoes even with Cr std 0 (the old AND gate required both).
+    std::vector<int16_t> y, cb, cr;
+    fill_skin_step(y, cb, cr, 16, 16, 107, 113, 147, 147);
+    EXPECT_EQ(tile_textui_fraction(y.data(), cb.data(), cr.data(), 16, 16, 0, 0, 16, 16),
+              0.0);
+    EXPECT_FALSE(tile_is_textui(y.data(), cb.data(), cr.data(), 16, 16, 0, 0, 16, 16));
+}
+
 TEST(HaarLayoutTest, TextImageUsesHaarTile) {
     EncoderConfig config;
     config.quality = 75.0f;

@@ -33,8 +33,10 @@ constexpr float kEdgeMeanGradientMax = 12.0f;  // concentrated step, not texture
 
 // Content-type thresholds on full-range BT.709 YCbCr (0..255).
 // Calibrated from colour-cluster probes on the benchmark photos; the
-// skin box follows Chai & Ngan (1999) Cb 77..127 / Cr 133..173
-// (studio-swing BT.601), re-centred to full-range BT.709.
+// skin box is the empirical envelope of the 16 Nov probe around the
+// measured skin cluster (Cb 105-126 / Cr 132-152) — consistent in
+// direction with Chai & Ngan (1999) (Cr > Cb), not a literal
+// conversion of its studio-swing values.
 constexpr double kSkinCbLo = 95, kSkinCbHi = 130;
 constexpr double kSkinCrLo = 131, kSkinCrHi = 175;
 constexpr double kSkinHueLo = -75, kSkinHueHi = -15;  // atan2(Cb-128, Cr-128)

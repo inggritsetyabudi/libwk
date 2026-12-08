@@ -52,10 +52,15 @@ struct BlockFeats {
     double hue = 0;
 };
 
+// #skinbox: skin box is Cb 95-130 / Cr 131-175 (Cr > Cb, as in
+// control_field.cpp and the 16 Nov diag) with hue atan2(Cb-128,
+// Cr-128); the uniformity gate is OR, like control_field — one
+// varying chroma channel is enough to separate skin from a
+// perfectly uniform beige wall.
 bool is_skin(const BlockFeats& f) {
-    return f.cb_mean >= 131 && f.cb_mean <= 175 && f.cr_mean >= 95 && f.cr_mean <= 130 &&
+    return f.cb_mean >= 95 && f.cb_mean <= 130 && f.cr_mean >= 131 && f.cr_mean <= 175 &&
            f.hue >= -75 && f.hue <= -15 && f.y_mean >= 50 && f.y_mean <= 220 &&
-           f.cb_std > 2 && f.cr_std > 2;
+           (f.cb_std > 2 || f.cr_std > 2);
 }
 
 bool is_textui(const BlockFeats& f) {
@@ -111,7 +116,7 @@ double tile_textui_fraction(const int16_t* y, const int16_t* cb, const int16_t* 
             f.cr_mean /= 64;
             f.cb_std = std::sqrt(std::max(0.0, cb2 / 64 - f.cb_mean * f.cb_mean));
             f.cr_std = std::sqrt(std::max(0.0, cr2 / 64 - f.cr_mean * f.cr_mean));
-            f.hue = std::atan2(f.cr_mean - 128, f.cb_mean - 128) * 180.0 / 3.14159265358979323846;
+            f.hue = std::atan2(f.cb_mean - 128, f.cr_mean - 128) * 180.0 / 3.14159265358979323846;
             f.otsu = otsu_sep(hist);
             f.edge_dens = static_cast<double>(edge_strong) / edge_total;
             if (is_textui(f)) ++textui;
