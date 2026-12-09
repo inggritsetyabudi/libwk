@@ -14,8 +14,17 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <cstdint>
+#include <random>
+#include <utility>
+#include <vector>
 #include "../src/arch/arch.h"
 #include "../src/arch/cpu_features.h"
+#include "../src/core/colorspace.h"
+#include "../src/core/simd_dispatch.h"
+#if defined(WK_ARCH_X86_64)
+#include "../src/arch/x86_64/kernels_avx2.h"
+#endif
 
 using namespace wk;
 
@@ -122,4 +131,145 @@ TEST(ArchTest, CpuFeaturesMatchesCompileTimeTarget) {
     EXPECT_FALSE(features.sve);
     EXPECT_FALSE(features.sve2);
 #endif
+}
+
+// ---- Fase 12 S0: dispatch table + K6 subsample_420 (AVX2) ----
+// TDD: these tests were written before the AVX2 kernel existed, so
+// they failed (link error: no subsample_420_avx2 symbol) until the
+// kernel landed; the dispatch-selection test fails while the table
+// still resolves to scalar.
+
+namespace {
+
+// Deterministic pseudo-random plane in [lo, hi].
+std::vector<int16_t> RandomPlane(uint32_t w, uint32_t h, int lo, int hi,
+                                 uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> dist(lo, hi);
+    std::vector<int16_t> plane(static_cast<size_t>(w) * h);
+    for (auto& v : plane) {
+        v = static_cast<int16_t>(dist(rng));
+    }
+    return plane;
+}
+
+uint32_t SubsampleOutW(uint32_t w) { return (w + 1) / 2; }
+uint32_t SubsampleOutH(uint32_t h) { return (h + 1) / 2; }
+
+void ExpectSubsampleIdentical(const std::vector<int16_t>& in, uint32_t w,
+                              uint32_t h, dispatch::Subsample420Fn other) {
+    std::vector<int16_t> ref(SubsampleOutW(w) * SubsampleOutH(h));
+    std::vector<int16_t> got(ref.size());
+    subsample_420_scalar(in.data(), ref.data(), w, h);
+    other(in.data(), got.data(), w, h);
+    EXPECT_EQ(got, ref) << "w=" << w << " h=" << h;
+}
+
+}  // namespace
+
+TEST(DispatchTest, SelectsAvx2WhenAvailable) {
+    const arch::CpuFeatures features = arch::cpu_features();
+    const dispatch::Table& table = dispatch::table();
+    if (features.avx2) {
+        EXPECT_STREQ(table.subsample_420_impl, "avx2");
+        EXPECT_NE(table.subsample_420, &subsample_420_scalar);
+    } else {
+        EXPECT_STREQ(table.subsample_420_impl, "scalar");
+        EXPECT_EQ(table.subsample_420, &subsample_420_scalar);
+    }
+}
+
+TEST(DispatchTest, ScalarFallbackWhenAvx2Disabled) {
+    // Force re-resolution with no ISA flags: the table must fall
+    // back to scalar, and the dispatched call must still be correct.
+    struct RestoreOverride {
+        ~RestoreOverride() { dispatch::override_features(nullptr); }
+    };
+    RestoreOverride restore;
+    arch::CpuFeatures no_simd;
+    dispatch::override_features(&no_simd);
+    const dispatch::Table& table = dispatch::table();
+    EXPECT_STREQ(table.subsample_420_impl, "scalar");
+    EXPECT_EQ(table.subsample_420, &subsample_420_scalar);
+    const auto in = RandomPlane(37, 23, 0, 4095, 7);
+    ExpectSubsampleIdentical(in, 37, 23, &subsample_420);
+    // Restore real detection: AVX2 must be selected again here.
+    dispatch::override_features(nullptr);
+    if (arch::cpu_features().avx2) {
+        EXPECT_STREQ(dispatch::table().subsample_420_impl, "avx2");
+    }
+}
+
+TEST(DispatchTest, TableIsResolvedOnce) {
+    // Two reads return the same table object (resolve-once).
+    const dispatch::Table& first = dispatch::table();
+    const dispatch::Table& second = dispatch::table();
+    EXPECT_EQ(&first, &second);
+}
+
+#if defined(WK_ARCH_X86_64)
+
+// Scalar vs AVX2 must be bit-identical: random planes at every bit
+// depth the codec stores (samples are int16_t at 8/10/12-bit).
+TEST(Subsample420Avx2Test, MatchesScalarRandomAllDepths) {
+    const std::pair<uint32_t, uint32_t> sizes[] = {
+        {1, 1}, {2, 2}, {3, 3}, {5, 7}, {16, 16}, {17, 13},
+        {31, 29}, {64, 48}, {65, 65}, {257, 131}, {320, 240},
+    };
+    const int max_vals[] = {255, 1023, 4095};
+    uint32_t seed = 1234;
+    for (const auto& [w, h] : sizes) {
+        for (int mx : max_vals) {
+            const auto in = RandomPlane(w, h, 0, mx, seed++);
+            ExpectSubsampleIdentical(in, w, h, &arch::subsample_420_avx2);
+        }
+    }
+}
+
+// The kernel is exact for ANY int16 input (not only valid samples):
+// scalar (sum+2)/4 truncates toward zero, the AVX2 path corrects
+// the arithmetic shift for negative sums, so they must agree even
+// on negative and extreme values.
+TEST(Subsample420Avx2Test, MatchesScalarFullInt16Range) {
+    const std::pair<uint32_t, uint32_t> sizes[] = {
+        {1, 1}, {3, 5}, {17, 13}, {33, 31}, {64, 64},
+    };
+    uint32_t seed = 99;
+    for (const auto& [w, h] : sizes) {
+        const auto in = RandomPlane(w, h, -32768, 32767, seed++);
+        ExpectSubsampleIdentical(in, w, h, &arch::subsample_420_avx2);
+    }
+    // Hand-picked rounding edges: sums whose (sum+2) is -1..-3 mod 4,
+    // where floor-shift and trunc-division would disagree uncorrected.
+    for (int16_t v : {-1, -2, -3, -4, -5, -32768, 32767}) {
+        std::vector<int16_t> in(4, v);
+        ExpectSubsampleIdentical(in, 2, 2, &arch::subsample_420_avx2);
+    }
+}
+
+// Exhaustive small sizes: every odd/even width/height combination
+// up to 33x17 exercises the vector tail and the edge replication.
+TEST(Subsample420Avx2Test, MatchesScalarExhaustiveSmallSizes) {
+    uint32_t seed = 4242;
+    for (uint32_t w = 1; w <= 33; ++w) {
+        for (uint32_t h = 1; h <= 17; ++h) {
+            const auto in = RandomPlane(w, h, 0, 4095, seed++);
+            ExpectSubsampleIdentical(in, w, h, &arch::subsample_420_avx2);
+        }
+    }
+}
+
+#endif  // WK_ARCH_X86_64
+
+// The public entry point (dispatched) matches scalar on random
+// planes, whatever the resolved implementation is.
+TEST(Subsample420Test, DispatchedMatchesScalar) {
+    const std::pair<uint32_t, uint32_t> sizes[] = {
+        {1, 1}, {7, 5}, {33, 19}, {128, 96}, {333, 211},
+    };
+    uint32_t seed = 777;
+    for (const auto& [w, h] : sizes) {
+        const auto in = RandomPlane(w, h, 0, 4095, seed++);
+        ExpectSubsampleIdentical(in, w, h, &subsample_420);
+    }
 }

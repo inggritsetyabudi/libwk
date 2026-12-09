@@ -41,6 +41,7 @@ src/core/mode_stream.cpp
 src/core/parametric_table.cpp
 src/core/predict.cpp
 src/core/rans.cpp
+src/core/simd_dispatch.cpp
 src/core/superblock_quant.cpp
 src/core/textui_detect.cpp
 src/core/tile_util.cpp
@@ -305,9 +306,9 @@ src/arch/generic/threading.cpp
 # stub), so this section is empty on purpose.
 [arch_wasm]
 
-# x86-64 target: header-only today (cpu_features.h). No .cpp
-# files yet; SIMD kernels (Fase 12) will list their sources here.
+# x86-64 target: AVX2 kernels (Fase 12) + cpu_features.h.
 [arch_x86_64]
+src/arch/x86_64/kernels_avx2.cpp
 
 # AArch64 target: header-only today (cpu_features.h).
 [arch_aarch64]
