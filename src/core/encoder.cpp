@@ -20,7 +20,9 @@
 #include "colorspace.h"
 #include "decoder_internal.h"
 #include "lossless.h"
+#include "lossy_tile_decode.h"
 #include "lossy_tile_encode.h"
+#include "metrics.h"
 #include "threading.h"
 #include <wk/wk.h>
 #include <wk/wk.hpp>
@@ -147,6 +149,64 @@ static std::vector<uint16_t> expand_rgb16_to_rgba16(const Image& image) {
 // tiles; the chunks carry absolute canvas coordinates, while the tile
 // payloads are encoded from the image's own pixels exactly as if the
 // image were a still (so a lossy animation frame decodes
+// P2 (CAPCF) frozen constants (desain P2 2026-12-10): the q85 regime
+// that was validated, the SSIM threshold, and the one-step drop target.
+// Not configuration: changing them needs a new design + Setya's call.
+constexpr float kP2BaseQuality = 85.0f;
+constexpr float kP2SaturationSsimThreshold = 0.997f;
+constexpr float kP2DropQuality = 75.0f;
+
+// P2: RGB SSIM of a just-encoded tile against its source pixels, with
+// the exact definition the research grid used (mean over R/G/B of the
+// 8x8-window SSIM from metrics::compare_images). The tile payload is
+// decoded through the real decoder path (per-tile 420 upsample, same
+// YCbCr->RGB conversion as the frame decoder), so the pixels scored
+// are the pixels the decoder will produce.
+static Result<double> p2_tile_ssim(const Image& image,
+                                   std::span<const uint8_t> compressed,
+                                   uint32_t tx, uint32_t ty, uint32_t tile_size,
+                                   ChromaSubsampling subsampling,
+                                   uint8_t cicp_matrix, bool full_range) {
+    const uint32_t width = image.width();
+    const uint32_t height = image.height();
+    // V11/V12 tiles take their subsampling from the header flag, so
+    // the flag must match the tile's own subsampling.
+    const uint8_t layer_flags = static_cast<uint8_t>(
+        TILE_HAS_BASE |
+        (subsampling == ChromaSubsampling::YUV420 ? TILE_CHROMA_420 : 0));
+    auto decoded = decode_lossy_tile(compressed, static_cast<uint16_t>(tx),
+                                     static_cast<uint16_t>(ty), tile_size,
+                                     width, height, 8, subsampling,
+                                     layer_flags, false, false);
+    if (!decoded) return std::unexpected(decoded.error());
+    const uint32_t tw = decoded->geometry.tw;
+    const uint32_t th = decoded->geometry.th;
+    const ChromaSubsampling decoded_subsampling = decoded->geometry.subsampling;
+    std::vector<int16_t> cb_full(static_cast<size_t>(tw) * th);
+    std::vector<int16_t> cr_full(static_cast<size_t>(tw) * th);
+    if (decoded_subsampling == ChromaSubsampling::YUV420) {
+        upsample_420(decoded->cb_plane.data(), cb_full.data(), tw, th);
+        upsample_420(decoded->cr_plane.data(), cr_full.data(), tw, th);
+    } else {
+        cb_full = decoded->cb_plane;
+        cr_full = decoded->cr_plane;
+    }
+    Image dec_tile(tw, th, BitDepth::Bits8, false);
+    ycbcr_to_rgb(dec_tile.pixels().data(), decoded->y_plane.data(),
+                 cb_full.data(), cr_full.data(), tw, th, cicp_matrix, 8,
+                 full_range, false);
+    Image src_tile(tw, th, BitDepth::Bits8, false);
+    const uint32_t x0 = tx * tile_size;
+    const uint32_t y0 = ty * tile_size;
+    for (uint32_t row = 0; row < th; ++row) {
+        const uint8_t* src_row = image.row(y0 + row) + static_cast<size_t>(x0) * 3;
+        std::memcpy(src_tile.row(row), src_row, static_cast<size_t>(tw) * 3);
+    }
+    auto m = metrics::compare_images(src_tile, dec_tile, false);
+    if (!m) return std::unexpected(m.error());
+    return m->ssim;
+}
+
 // pixel-identically to that still). When allow_single_tile_at_origin
 // is false, a single TILE at (0, 0) is rejected: the decoder reads it
 // as the whole frame (SPEC 4.4), so a sub-rectangle frame must never
@@ -162,7 +222,10 @@ struct FrameTiles {
 static Result<FrameTiles> encode_image_tiles(
     const Image& image, const EncoderConfig& config, uint8_t tile_size_log2,
     uint32_t tile_x0, uint32_t tile_y0, bool allow_single_tile_at_origin,
-    bool allow_palette, EncodeStats* stats = nullptr) {
+    bool allow_palette, EncodeStats* stats = nullptr,
+    // P2 (CAPCF): false on the animation path, where the feature is
+    // inert by design (frames must behave exactly as stills do today).
+    bool allow_saturated_tile_drop = true) {
     const uint32_t width = image.width();
     const uint32_t height = image.height();
 
@@ -330,6 +393,13 @@ static Result<FrameTiles> encode_image_tiles(
     } else {
         size_t pixel_count = static_cast<size_t>(width) * height;
 
+        // P2 (CAPCF): active only at q85, 8-bit, lossy, with the flag
+        // on (and never on the animation path). Any other regime is
+        // inert: the encoder below behaves exactly as before.
+        const bool p2_active = allow_saturated_tile_drop &&
+                               config.use_saturated_tile_drop &&
+                               config.quality == kP2BaseQuality &&
+                               bit_depth == 8;
         std::vector<int16_t> y_plane(pixel_count);
         std::vector<int16_t> cb_plane_full(pixel_count);
         std::vector<int16_t> cr_plane_full(pixel_count);
@@ -468,13 +538,14 @@ static Result<FrameTiles> encode_image_tiles(
                             tile_cr = cr_plane_420.data();
                         }
                     }
-                    auto encode_tile = [&](bool use_haar, TileStats* tile_stats) {
+                    auto encode_tile = [&](bool use_haar, float quality,
+                                           TileStats* tile_stats) {
                         return encode_lossy_tile(
                             y_plane.data(), tile_cb, tile_cr,
                             classify_cb_plane, classify_cr_plane,
                             alpha_plane.empty() ? nullptr : alpha_plane.data(),
                             width, height, tx, ty, tile_size,
-                            config.quality, bit_depth,
+                            quality, bit_depth,
                             source_has_alpha,
                             tile_subsampling,
                             config.use_control_field,
@@ -484,30 +555,62 @@ static Result<FrameTiles> encode_image_tiles(
                             skin_drop_mask.empty() ? nullptr : skin_drop_mask.data(),
                             use_haar);
                     };
-                    auto dct_result = encode_tile(false, tile_stats_ptr);
-                    if (!dct_result) return dct_result;
-                    // #haar: a TextUI tile at 8-bit is also encoded
-                    // with the Haar transform and the smaller whole
-                    // tile wins (winning-only, like the V12/V13
-                    // promotion inside encode_lossy_tile). Photos
-                    // never reach here: the I90 fraction of a photo
-                    // tile is ~0, so their bytes are untouched.
-                    const uint32_t haar_x0 = tx * tile_size;
-                    const uint32_t haar_y0 = ty * tile_size;
-                    const uint32_t haar_tw = std::min(tile_size, width - haar_x0);
-                    const uint32_t haar_th = std::min(tile_size, height - haar_y0);
-                    if (bit_depth == 8 &&
-                        tile_is_textui(y_plane.data(), classify_cb_plane, classify_cr_plane,
-                                       width, height, haar_x0, haar_y0, haar_tw, haar_th)) {
-                        TileStats haar_stats{};
-                        TileStats* haar_stats_ptr = (stats != nullptr) ? &haar_stats : nullptr;
-                        auto haar_result = encode_tile(true, haar_stats_ptr);
-                        if (!haar_result) return haar_result;
-                        if (haar_result->compressed.size() < dct_result->compressed.size()) {
-                            return haar_result;
+                    // One encode at the given base quality, with the
+                    // normal Haar trial: exactly what a standalone
+                    // encode at that quality does for this tile.
+                    auto encode_once = [&](float quality, TileStats* tile_stats_ptr)
+                        -> Result<TileEncodeResult> {
+                        auto dct_result = encode_tile(false, quality, tile_stats_ptr);
+                        if (!dct_result) return dct_result;
+                        // #haar: a TextUI tile at 8-bit is also encoded
+                        // with the Haar transform and the smaller whole
+                        // tile wins (winning-only, like the V12/V13
+                        // promotion inside encode_lossy_tile). Photos
+                        // never reach here: the I90 fraction of a photo
+                        // tile is ~0, so their bytes are untouched.
+                        const uint32_t haar_x0 = tx * tile_size;
+                        const uint32_t haar_y0 = ty * tile_size;
+                        const uint32_t haar_tw = std::min(tile_size, width - haar_x0);
+                        const uint32_t haar_th = std::min(tile_size, height - haar_y0);
+                        if (bit_depth == 8 &&
+                            tile_is_textui(y_plane.data(), classify_cb_plane, classify_cr_plane,
+                                           width, height, haar_x0, haar_y0, haar_tw, haar_th)) {
+                            TileStats haar_stats{};
+                            TileStats* haar_stats_ptr = (stats != nullptr) ? &haar_stats : nullptr;
+                            auto haar_result = encode_tile(true, quality, haar_stats_ptr);
+                            if (!haar_result) return haar_result;
+                            if (haar_result->compressed.size() < dct_result->compressed.size()) {
+                                return haar_result;
+                            }
+                        }
+                        return dct_result;
+                    };
+                    auto first_result = encode_once(config.quality, tile_stats_ptr);
+                    if (!first_result) return first_result;
+                    // P2 two-pass: a saturated tile (q85 SSIM vs
+                    // source >= 0.997) is re-encoded at q75, the only
+                    // change being the base quality. Tiles with alpha
+                    // never drop: RGB SSIM cannot see alpha quality.
+                    if (p2_active && !source_has_alpha) {
+                        auto ssim = p2_tile_ssim(image, first_result->compressed,
+                                                 tx, ty, tile_size,
+                                                 first_result->subsampling,
+                                                 config.cicp.matrix,
+                                                 config.cicp.full_range);
+                        if (!ssim) {
+                            return Result<TileEncodeResult>(
+                                std::unexpected(ssim.error()));
+                        }
+                        if (*ssim >= kP2SaturationSsimThreshold) {
+                            TileStats drop_stats{};
+                            TileStats* drop_stats_ptr = (stats != nullptr) ? &drop_stats : nullptr;
+                            auto drop_result = encode_once(kP2DropQuality, drop_stats_ptr);
+                            if (!drop_result) return drop_result;
+                            drop_result->stats.p2_dropped = true;
+                            return drop_result;
                         }
                     }
-                    return dct_result;
+                    return first_result;
                 });
                 futures.push_back(std::move(future));
             }
@@ -936,7 +1039,8 @@ Result<std::vector<uint8_t>> encode_animation_at_tile_size(const EncoderConfig& 
         auto frame_tiles = encode_image_tiles(
             image, config, tile_size_log2, rect_x / tile_size, rect_y / tile_size,
             /*allow_single_tile_at_origin=*/is_full_canvas,
-            /*allow_palette=*/false);
+            /*allow_palette=*/false, /*stats=*/nullptr,
+            /*allow_saturated_tile_drop=*/false);
         if (!frame_tiles) return std::unexpected(frame_tiles.error());
 
         AnimFrame frame;
