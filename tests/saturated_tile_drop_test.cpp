@@ -1,7 +1,8 @@
 // Copyright 2026 Inggrit Setya Budi
 // SPDX-License-Identifier: Apache-2.0
 //
-// P2 (CAPCF) saturated-tile drop: q85-only, opt-in, default OFF.
+// P2 (CAPCF) saturated-tile drop: q85-only, default ON since
+// 2026-12-11 (blind A/B 34/34, Gate C 12/12; PR #75 merged).
 // TDD tests for the feature (desain P2 2026-12-10, Gate D3).
 
 #include <gtest/gtest.h>
@@ -92,22 +93,33 @@ EncoderConfig q85_p2() {
 
 }  // namespace
 
-TEST(SaturatedTileDropTest, FlagOffByteIdentical) {
-    // Default (flag OFF) must equal an explicit OFF config, on both a
-    // flat and a noisy image: the flag adds no branch when off.
+TEST(SaturatedTileDropTest, FlagDefaultIsOn) {
+    // Default (now ON) must equal an explicit ON config, on both a
+    // flat and a noisy image. On the flat image the default must also
+    // differ from an explicit OFF config: the default really drops.
     using Maker = std::function<Image(uint32_t, uint32_t)>;
     for (const Maker& make : {Maker([](uint32_t w, uint32_t h) { return make_solid_rgb(w, h); }),
                               Maker(make_photo_like_rgb)}) {
         Image image = make(64, 64);
-        EncoderConfig off;
-        off.quality = 85.0f;
-        off.use_saturated_tile_drop = false;
-        auto a = encode(image, off);
+        EncoderConfig on;
+        on.quality = 85.0f;
+        on.use_saturated_tile_drop = true;
+        auto a = encode(image, on);
         ASSERT_TRUE(a.has_value());
         auto b = encode(image, EncoderConfig{.quality = 85.0f});
         ASSERT_TRUE(b.has_value());
         EXPECT_EQ(*a, *b);
     }
+    // The flat image drops under the default: default != explicit OFF.
+    Image flat = make_solid_rgb(64, 64);
+    EncoderConfig off;
+    off.quality = 85.0f;
+    off.use_saturated_tile_drop = false;
+    auto c = encode(flat, off);
+    ASSERT_TRUE(c.has_value());
+    auto d = encode(flat, EncoderConfig{.quality = 85.0f});
+    ASSERT_TRUE(d.has_value());
+    EXPECT_NE(*c, *d);
 }
 
 TEST(SaturatedTileDropTest, FlatTileDropsAndMatchesQ75Standalone) {

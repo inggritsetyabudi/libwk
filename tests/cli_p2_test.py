@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""CLI end-to-end tests for the P2 saturated-tile drop (q85, opt-in).
+"""CLI end-to-end tests for the P2 saturated-tile drop (q85, default ON
+since 2026-12-11; --no-saturated-tile-drop for explicit OFF).
 
 Run by ctest as: cli_p2_test.py <wkenc> <wkdec>
 Generates all fixtures itself (PPM8 + PNG16, pure Python) in a temp dir,
@@ -98,6 +99,38 @@ def main():
         r = run(wkenc, ["--no-saturated-tile-drop", "--quality", "85",
                         src, out_off])
         c.check("explicit_off_q85_rc0", r.returncode == 0,
+                "rc=%d err=%s" % (r.returncode, r.stderr[-300:]))
+
+        # Default ON: plain --quality 85 (no flag) drops the flat tile
+        # and equals the explicit-flag file.
+        out_def = os.path.join(d, "flat_default.wk")
+        r = run(wkenc, ["--quality", "85", "--verbose", src, out_def])
+        c.check("default_q85_rc0", r.returncode == 0,
+                "rc=%d err=%s" % (r.returncode, r.stderr[-300:]))
+        c.check("default_q85_verbose_p2_line",
+                "P2:" in r.stderr and "dijatuhkan ke q75" in r.stderr,
+                "stderr tail: %s" % r.stderr[-300:])
+        if os.path.exists(out) and os.path.exists(out_def):
+            c.check("default_q85_equals_explicit_flag",
+                    open(out, "rb").read() == open(out_def, "rb").read(),
+                    "sizes %d vs %d" % (os.path.getsize(out),
+                                        os.path.getsize(out_def)))
+        if os.path.exists(out_def) and os.path.exists(out_off):
+            c.check("default_q85_differs_from_explicit_off",
+                    open(out_def, "rb").read() != open(out_off, "rb").read())
+
+        # Default ON must never fail-fast on regimes where P2 is inert:
+        # plain q75, lossless, and 10-bit all encode fine with no flag.
+        r = run(wkenc, [src, os.path.join(d, "flat_q75def.wk")])
+        c.check("default_plain_q75_rc0", r.returncode == 0,
+                "rc=%d err=%s" % (r.returncode, r.stderr[-300:]))
+        r = run(wkenc, ["--lossless", src,
+                        os.path.join(d, "flat_lossless.wk")])
+        c.check("default_lossless_rc0", r.returncode == 0,
+                "rc=%d err=%s" % (r.returncode, r.stderr[-300:]))
+        r = run(wkenc, ["--quality", "85", src16,
+                        os.path.join(d, "flat10.wk")])
+        c.check("default_q85_10bit_rc0", r.returncode == 0,
                 "rc=%d err=%s" % (r.returncode, r.stderr[-300:]))
 
         # Error: flag without an explicit --quality 85.
