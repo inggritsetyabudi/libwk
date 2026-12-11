@@ -221,6 +221,8 @@ void ycbcr_to_rgb(uint8_t* rgb, const int16_t* y_plane,
                    uint8_t cicp_matrix, uint8_t bit_depth, bool full_range,
                    bool has_alpha, const int16_t* alpha_plane = nullptr);
 
+void subsample_420_scalar(const int16_t* in, int16_t* out,
+                          uint32_t width, uint32_t height);
 void subsample_420(const int16_t* in, int16_t* out,
                     uint32_t width, uint32_t height);
 

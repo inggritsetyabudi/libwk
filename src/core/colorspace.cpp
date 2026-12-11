@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "simd_dispatch.h"
+
 namespace wk {
 
 void rgb_to_ycbcr(int16_t* y_plane, int16_t* cb_plane, int16_t* cr_plane,
@@ -144,6 +146,13 @@ void ycbcr_to_rgb(uint8_t* rgb, const int16_t* y_plane,
 
 void subsample_420(const int16_t* in, int16_t* out,
                     uint32_t width, uint32_t height) {
+    // Fase 12 dispatch: scalar on machines without AVX2, AVX2 kernel
+    // where available. Both are bit-identical (see arch_test.cpp).
+    dispatch::table().subsample_420(in, out, width, height);
+}
+
+void subsample_420_scalar(const int16_t* in, int16_t* out,
+                           uint32_t width, uint32_t height) {
     const uint32_t out_w = (width + 1) / 2;
     const uint32_t out_h = (height + 1) / 2;
 
