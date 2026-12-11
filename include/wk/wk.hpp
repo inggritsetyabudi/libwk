@@ -227,8 +227,10 @@ namespace wk
         // P2 (CAPCF): saturated-tile quality drop. When true and quality is
         // exactly 85 at 8-bit lossy, a tile whose q85 SSIM vs source is
         // >= 0.997 is re-encoded at quality 75 (see desain P2 2026-12-10).
-        // Default off.
-        bool use_saturated_tile_drop = false;
+        // Default on since 2026-12-11 (blind A/B 34/34 no visible
+        // difference, Gate C 12/12 on the real encoder; PR #75 merged,
+        // default flipped by PR #76).
+        bool use_saturated_tile_drop = true;
         // Cross-component linear model (CCLM) chroma prediction (V10):
         // predict each chroma block from its co-located reconstructed
         // luma as a*luma + b, with (a, b) derived from the neighbours.

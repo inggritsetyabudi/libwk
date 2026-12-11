@@ -194,7 +194,7 @@ void print_usage() {
         << "  --coeff-stats           Print per-coefficient-position stream sizes\n"
         << "  --control-field         Enable the Phase 2 perceptual control field (off by default)\n"
         << "  --no-control-field      Disable the perceptual control field\n"
-        << "  --saturated-tile-drop   Enable the P2 saturated-tile drop (q85, 8-bit only; off by default)\n"
+        << "  --saturated-tile-drop   Enable the P2 saturated-tile drop (q85, 8-bit only; on by default)\n"
         << "  --no-saturated-tile-drop\n"
         << "                          Disable the P2 saturated-tile drop\n"
         << "  --cclm                  Enable CCLM chroma prediction (on by default)\n"
@@ -403,7 +403,8 @@ void print_verbose_encode_report(const wk::EncodeStats& stats,
               << " B, ratio " << ratio_buf << "x, encode " << encode_ms
               << " ms (analysis " << analysis_sum << " ms + RDO " << rdo_sum
               << " ms + streams " << stream_sum << " ms summed over tiles)\n";
-    if (config.use_saturated_tile_drop) {
+    if (config.use_saturated_tile_drop && config.quality == 85.0f && !config.lossless &&
+        config.bit_depth == wk::BitDepth::Bits8) {
         std::cerr << "P2: " << p2_dropped << " tile dijatuhkan ke q75 (dari "
                   << stats.tiles.size() << " tile)\n";
     }
@@ -607,6 +608,11 @@ int main(int argc, char* argv[]) {
     // P2 (CAPCF): --quality must be given explicitly as 85 for the
     // flag to be accepted (the default quality is 75, which is inert).
     bool quality_explicit = false;
+    // P2 default is ON since 2026-12-11, so the fail-fast checks below
+    // must only fire when the user passed --saturated-tile-drop
+    // explicitly; a plain default encode must never error for being
+    // q75, lossless, or 10/12-bit (the encoder is inert there).
+    bool p2_flag_explicit = false;
     // Animation flags (Fase 9 Slice 3): uniform delay for all frames,
     // loop count, and the canvas background. #anim #fase9
     uint16_t anim_loop_count = 0;
@@ -721,6 +727,7 @@ int main(int argc, char* argv[]) {
             config.use_control_field = false;
         } else if (arg == "--saturated-tile-drop") {
             config.use_saturated_tile_drop = true;
+            p2_flag_explicit = true;
         } else if (arg == "--no-saturated-tile-drop") {
             config.use_saturated_tile_drop = false;
         } else if (arg == "--cclm") {
@@ -889,7 +896,9 @@ int main(int argc, char* argv[]) {
     const bool animation_mode = positional.size() >= 3;
     // P2 (CAPCF) fail-fast: the flag only works at --quality 85 lossy.
     // The bit-depth check needs the input, so it lives in each path.
-    if (config.use_saturated_tile_drop) {
+    // Only the explicit flag is fail-fast; the default-ON path skips
+    // this (the encoder gates P2 on q85/8-bit/lossy itself).
+    if (p2_flag_explicit) {
         if (!quality_explicit || config.quality != 85.0f) {
             wk::tool::log_error(
                 "--saturated-tile-drop requires --quality 85");
@@ -910,6 +919,10 @@ int main(int argc, char* argv[]) {
     }
 
     if (animation_mode) {
+        // P2 is inert on the animation path anyway (the encoder never
+        // drops there); clear the default so the animation bit-depth
+        // check below only ever sees an explicit flag.
+        if (!p2_flag_explicit) config.use_saturated_tile_drop = false;
         return encode_animation_cli(positional, output_path, config, anim_loop_count,
                                     anim_delay_ms, anim_background_rgba, metrics,
                                     tile_stats, exif_source_path, icc_source_path,
@@ -942,7 +955,9 @@ int main(int argc, char* argv[]) {
     }
     // P2 (CAPCF): the flag is 8-bit only; the encoder would be inert
     // at 10/12-bit, so the CLI rejects the combination outright.
-    if (config.use_saturated_tile_drop && config.bit_depth != wk::BitDepth::Bits8) {
+    // Only the explicit flag is rejected; the default-ON path is inert
+    // at 10/12-bit and must not error.
+    if (p2_flag_explicit && config.bit_depth != wk::BitDepth::Bits8) {
         wk::tool::log_error("--saturated-tile-drop requires 8-bit input");
         return 1;
     }
