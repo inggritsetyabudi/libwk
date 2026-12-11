@@ -64,6 +64,7 @@ if(WK_BUILD_TESTS)
     wk_add_test(adaptive_chroma_test tests/adaptive_chroma_test.cpp)
     wk_add_test(hdr_test tests/hdr_test.cpp)
     wk_add_test(haar_test tests/haar_test.cpp)
+    wk_add_test(saturated_tile_drop_test tests/saturated_tile_drop_test.cpp)
     wk_add_test(tonemap_test tests/tonemap_test.cpp)
     wk_add_test(tool_log_test tests/tool_log_test.cpp)
     wk_add_test(tile_util_test tests/tile_util_test.cpp)
@@ -112,6 +113,13 @@ if(WK_BUILD_TESTS)
                 $<TARGET_FILE:wkenc> $<TARGET_FILE:wkdec>
                 $<TARGET_FILE:wkmetric> $<TARGET_FILE:wkmeta-dump>
                 $<TARGET_FILE:wkmeta-edit> $<TARGET_FILE:wkview>)
+        # CLI test for the P2 saturated-tile drop (q85, opt-in):
+        # drives the built wkenc/wkdec binaries on fixtures the
+        # script generates itself.
+        add_test(NAME cli_p2_test
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_LIST_DIR}/../tests/cli_p2_test.py
+                $<TARGET_FILE:wkenc> $<TARGET_FILE:wkdec>)
     else()
         message(STATUS "Python3 not found: source_lists_test skipped")
     endif()
