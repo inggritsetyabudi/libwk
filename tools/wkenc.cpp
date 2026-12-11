@@ -194,6 +194,9 @@ void print_usage() {
         << "  --coeff-stats           Print per-coefficient-position stream sizes\n"
         << "  --control-field         Enable the Phase 2 perceptual control field (off by default)\n"
         << "  --no-control-field      Disable the perceptual control field\n"
+        << "  --saturated-tile-drop   Enable the P2 saturated-tile drop (q85, 8-bit only; off by default)\n"
+        << "  --no-saturated-tile-drop\n"
+        << "                          Disable the P2 saturated-tile drop\n"
         << "  --cclm                  Enable CCLM chroma prediction (on by default)\n"
         << "  --no-cclm               Disable CCLM chroma prediction\n"
         << "  --adaptive-chroma-subsampling\n"
@@ -348,11 +351,13 @@ void print_verbose_encode_report(const wk::EncodeStats& stats,
 
     size_t tiles_total = 0;
     double analysis_sum = 0, rdo_sum = 0, stream_sum = 0;
+    size_t p2_dropped = 0;
     for (const auto& t : stats.tiles) {
         tiles_total += t.total_bytes;
         analysis_sum += t.analysis_ms;
         rdo_sum += t.rdo_ms;
         stream_sum += t.stream_ms;
+        if (t.p2_dropped) ++p2_dropped;
     }
     const size_t overhead = output_bytes.size() > tiles_total
                                 ? output_bytes.size() - tiles_total : 0;
@@ -379,6 +384,7 @@ void print_verbose_encode_report(const wk::EncodeStats& stats,
         std::cerr << "tile " << i << " (" << tx << "," << ty << ") " << tw << "x" << th
                   << ": layout " << wk::tool::colorize(wk::tool::lossy_layout_name(t.layout_tag), tag_cyan.c_str(), color)
                   << " | " << t.total_bytes << " B (" << share_buf << "%)"
+                  << (t.p2_dropped ? " [P2 drop]" : "")
                   << " | quant " << t.quant_table_bytes << " B (Y[0]=" << t.quant_y_dc_step
                   << " C[0]=" << t.quant_c_dc_step << ")"
                   << " | modes " << t.mode_bytes << " B (" << t.mode_symbol_count << " symbols)"
@@ -397,6 +403,10 @@ void print_verbose_encode_report(const wk::EncodeStats& stats,
               << " B, ratio " << ratio_buf << "x, encode " << encode_ms
               << " ms (analysis " << analysis_sum << " ms + RDO " << rdo_sum
               << " ms + streams " << stream_sum << " ms summed over tiles)\n";
+    if (config.use_saturated_tile_drop) {
+        std::cerr << "P2: " << p2_dropped << " tile dijatuhkan ke q75 (dari "
+                  << stats.tiles.size() << " tile)\n";
+    }
 }
 
 
@@ -455,6 +465,12 @@ int encode_animation_cli(const std::vector<std::string>& frame_paths,
         config.bit_depth = flag_depth;
     } else {
         config.bit_depth = first.bit_depth();
+    }
+    // P2 (CAPCF): the flag is 8-bit only; the encoder would be inert
+    // at 10/12-bit, so the CLI rejects the combination outright.
+    if (config.use_saturated_tile_drop && config.bit_depth != wk::BitDepth::Bits8) {
+        wk::tool::log_error("--saturated-tile-drop requires 8-bit input");
+        return 1;
     }
     if (cicp_flag.has_value()) {
         config.cicp = *cicp_flag;
@@ -588,6 +604,9 @@ int main(int argc, char* argv[]) {
     bool coeff_stats = false;
     bool metrics = false;
     bool verbose = false;
+    // P2 (CAPCF): --quality must be given explicitly as 85 for the
+    // flag to be accepted (the default quality is 75, which is inert).
+    bool quality_explicit = false;
     // Animation flags (Fase 9 Slice 3): uniform delay for all frames,
     // loop count, and the canvas background. #anim #fase9
     uint16_t anim_loop_count = 0;
@@ -608,6 +627,7 @@ int main(int argc, char* argv[]) {
                 std::cerr << "Error: invalid quality value\n";
                 return 1;
             }
+            quality_explicit = true;
             if (config.quality < 0.0f || config.quality > 100.0f) {
                 std::cerr << "Error: quality must be in the range 0..100\n";
                 return 1;
@@ -699,6 +719,10 @@ int main(int argc, char* argv[]) {
             config.use_control_field = true;
         } else if (arg == "--no-control-field") {
             config.use_control_field = false;
+        } else if (arg == "--saturated-tile-drop") {
+            config.use_saturated_tile_drop = true;
+        } else if (arg == "--no-saturated-tile-drop") {
+            config.use_saturated_tile_drop = false;
         } else if (arg == "--cclm") {
             config.use_cclm = true;
         } else if (arg == "--no-cclm") {
@@ -863,6 +887,20 @@ int main(int argc, char* argv[]) {
     // frames, the last is the output. One or two positionals stay the
     // still-image form (input, optional output). #anim #fase9
     const bool animation_mode = positional.size() >= 3;
+    // P2 (CAPCF) fail-fast: the flag only works at --quality 85 lossy.
+    // The bit-depth check needs the input, so it lives in each path.
+    if (config.use_saturated_tile_drop) {
+        if (!quality_explicit || config.quality != 85.0f) {
+            wk::tool::log_error(
+                "--saturated-tile-drop requires --quality 85");
+            return 1;
+        }
+        if (config.lossless) {
+            wk::tool::log_error(
+                "--saturated-tile-drop cannot be used with --lossless");
+            return 1;
+        }
+    }
     if (animation_mode) {
         output_path = positional.back();
         positional.pop_back();
@@ -901,6 +939,12 @@ int main(int argc, char* argv[]) {
         config.bit_depth = flag_depth;
     } else {
         config.bit_depth = image->bit_depth();
+    }
+    // P2 (CAPCF): the flag is 8-bit only; the encoder would be inert
+    // at 10/12-bit, so the CLI rejects the combination outright.
+    if (config.use_saturated_tile_drop && config.bit_depth != wk::BitDepth::Bits8) {
+        wk::tool::log_error("--saturated-tile-drop requires 8-bit input");
+        return 1;
     }
     if (cicp_flag.has_value()) {
         config.cicp = *cicp_flag;

@@ -224,6 +224,11 @@ namespace wk
         // textured -> 1.25 boost cost meadow -0.97 dB).
         // Default off.
         bool use_control_field = false;
+        // P2 (CAPCF): saturated-tile quality drop. When true and quality is
+        // exactly 85 at 8-bit lossy, a tile whose q85 SSIM vs source is
+        // >= 0.997 is re-encoded at quality 75 (see desain P2 2026-12-10).
+        // Default off.
+        bool use_saturated_tile_drop = false;
         // Cross-component linear model (CCLM) chroma prediction (V10):
         // predict each chroma block from its co-located reconstructed
         // luma as a*luma + b, with (a, b) derived from the neighbours.
@@ -331,6 +336,8 @@ namespace wk
         size_t span_symbol_count = 0;
         uint16_t quant_y_dc_step = 0;
         uint16_t quant_c_dc_step = 0;
+        // P2 (CAPCF): true when this tile was dropped to q75.
+        bool p2_dropped = false;
         double analysis_ms = 0;  // tile analysis + quant setup, before RDO
         double rdo_ms = 0;       // block RDO: predict+transform+quant
         double stream_ms = 0;    // stream serialization incl. rANS
