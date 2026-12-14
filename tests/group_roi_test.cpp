@@ -34,6 +34,7 @@
 #include <wk/wk.hpp>
 
 #include "../src/core/common.h"
+#include "golden_sha256.h"
 #include "../src/core/container.h"
 #include "../src/core/decoder_internal.h"
 #include "../src/core/mode_stream.h"
@@ -250,23 +251,20 @@ Image make_gradient_16bit(uint32_t w, uint32_t h, BitDepth bd) {
             uint16_t g = static_cast<uint16_t>((static_cast<uint32_t>(y) * maxv) / (h - 1));
             uint16_t b = static_cast<uint16_t>(maxv / 2);
             if (x >= w / 2) {
-                // Quarter-amplitude checkerboard + light noise: enough
-                // texture/edges to exercise group + ROI paths, but NOT a
-                // full-amplitude checkerboard — at 12-bit that made the
-                // encode alone take >14 min CPU (the Slice 0 hotspot,
-                // tail_magnitude O(limit^2) on max-|q| blocks; Slice 6's
-                // problem, not this test's job — see the Slice 4 report).
-                // Period 8 px (one DCT block): blocks are flat, edges sit
-                // between blocks — a 2 px period made every block
-                // max-frequency and still took >7 min CPU at quarter
-                // amplitude, so it was replaced too.
-                const uint16_t chk = ((x / 8 + y / 8) % 2 == 0) ? (maxv * 3 / 4) : (maxv / 4);
-                const int noise = static_cast<int>(rnd() % 16) - 8;
-                r = static_cast<uint16_t>(std::clamp(static_cast<int>(chk) + noise * scale, 0,
+                // Full-amplitude 2 px checkerboard + noise +-32*scale
+                // (hard D14 fixture, restored after Slice 6; previously
+                // quarter-amplitude period 8 px + light noise because
+                // the Slice 0 tail_magnitude O(limit^2) hotspot made
+                // the 12-bit encode take >14 min CPU). Golden hash in
+                // the test locks the exact encode bytes.
+                const uint16_t chk = ((x / 2 + y / 2) % 2 == 0) ? maxv : 0;
+                const int amp = 32 * scale;
+                const int noise = static_cast<int>(rnd() % (2 * amp)) - amp;
+                r = static_cast<uint16_t>(std::clamp(static_cast<int>(chk) + noise, 0,
                                                      static_cast<int>(maxv)));
-                g = static_cast<uint16_t>(std::clamp(static_cast<int>(b) + noise * scale, 0,
+                g = static_cast<uint16_t>(std::clamp(static_cast<int>(b) + noise, 0,
                                                      static_cast<int>(maxv)));
-                b = static_cast<uint16_t>(std::clamp(static_cast<int>(g) + (noise / 2) * scale, 0,
+                b = static_cast<uint16_t>(std::clamp(static_cast<int>(g) + noise / 2, 0,
                                                      static_cast<int>(maxv)));
             }
             px[i + 0] = r;
@@ -285,6 +283,19 @@ TEST(GroupRoiTest, DecodeGroupAndRoiIdenticalToFullDecode10And12Bit) {
         config.tile_size_log2 = 8;  // 256 px tiles -> 3x2 grid on 600x400
         auto encoded = encode(make_gradient_16bit(600, 400, bd), config);
         ASSERT_TRUE(encoded.has_value()) << encoded.error().message;
+        // Golden encode hash (D14), afbf8ab4 reference; see
+        // animation_encoder_test.cpp expect_golden rationale.
+        if (bd == BitDepth::Bits10) {
+            EXPECT_EQ(encoded->size(), 106635u) << "group10 actual sha256="
+                                           << wk_test::sha256_hex(*encoded);
+            EXPECT_EQ(wk_test::sha256_hex(*encoded), "948a1fe2ae64dc7ff4be8837f1f98ca9a0156f786eeeaaa36e40a9d13bcb0cec")
+                << "group10 actual size=" << encoded->size();
+        } else {
+            EXPECT_EQ(encoded->size(), 106490u) << "group12 actual sha256="
+                                           << wk_test::sha256_hex(*encoded);
+            EXPECT_EQ(wk_test::sha256_hex(*encoded), "f0295f6c1031e63bc8b824d1426305b379672022a0290a51dddb4001caccc520")
+                << "group12 actual size=" << encoded->size();
+        }
         auto full = decode(*encoded);
         ASSERT_TRUE(full.has_value()) << full.error().message;
         ASSERT_EQ(full->bit_depth(), bd);
