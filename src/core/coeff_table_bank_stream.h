@@ -27,6 +27,11 @@ enum class CoeffTableBankMode : uint8_t {
     PackedTwoBitIndices = 5,
 };
 
+// #sa: bank byte count from pre-serialized per-position table
+// entries (serialize_coefficient_table bytes), mirroring the mode
+// choice write_coefficient_table_bank makes for the same entries.
+[[nodiscard]] size_t serialized_coefficient_table_bank_size(
+    std::span<const std::vector<uint8_t>> serialized_tables);
 [[nodiscard]] Result<void> write_coefficient_table_bank(ByteWriter& writer,
                                                         std::span<const LossyCoeffTable> tables,
                                                         int num_symbols,

@@ -30,17 +30,6 @@ struct TableBankEntry {
     };
 }
 
-[[nodiscard]] Result<std::vector<uint8_t>> serialize_table(const LossyCoeffTable& table,
-                                                           int num_symbols,
-                                                           const std::optional<ParametricM3> params = std::nullopt) {
-    ByteWriter writer;
-    auto written = write_coefficient_table(writer, table, num_symbols, nullptr, params);
-    if (!written) {
-        return std::unexpected(written.error());
-    }
-    return writer.finish();
-}
-
 [[nodiscard]] size_t packed_index_bytes(size_t index_count, uint8_t bits_per_index) {
     return (index_count * bits_per_index + 7u) / 8u;
 }
@@ -111,92 +100,74 @@ struct TableBankEntry {
     return indices;
 }
 
-[[nodiscard]] Result<std::vector<TableBankEntry>> build_table_bank(std::span<const LossyCoeffTable> tables,
-                                                                   int num_symbols,
-                                                                   std::span<const std::optional<ParametricM3>> params,
-                                                                   std::vector<uint8_t>& table_indices,
-                                                                   size_t& inline_size) {
-    std::vector<TableBankEntry> bank;
-    table_indices.clear();
-    table_indices.reserve(tables.size());
-    inline_size = 1u;
+// #sa: bank layout (mode + size + dedup) computed from the
+// pre-serialized per-position entries; shared by the writer and the
+// size computation so the two cannot drift. Mode candidate order
+// and strict-less tie-breaking match the original writer exactly.
+struct BankLayout {
+    CoeffTableBankMode mode = CoeffTableBankMode::InlineTables;
+    size_t size = 0;
+    std::vector<size_t> distinct;  // first-appearance positions
+    std::vector<uint8_t> indices;  // per position, when requested
+};
 
-    for (size_t table_index = 0; table_index < tables.size(); ++table_index) {
-        const auto& table = tables[table_index];
-        // #m3: a parametric position serializes to its 8 fitted bytes,
-        // so identical parameters dedup to one bank entry naturally.
-        const std::optional<ParametricM3> param =
-            table_index < params.size() ? params[table_index] : std::nullopt;
-        auto serialized = serialize_table(table, num_symbols, param);
-        if (!serialized) {
-            return std::unexpected(serialized.error());
-        }
-        inline_size += serialized->size();
-
+[[nodiscard]] BankLayout bank_layout(std::span<const std::vector<uint8_t>> serialized,
+                                     bool want_indices) {
+    BankLayout layout;
+    if (serialized.empty()) {
+        return layout;
+    }
+    if (want_indices) {
+        layout.indices.reserve(serialized.size());
+    }
+    size_t inline_size = 1u;
+    for (size_t pos = 0; pos < serialized.size(); ++pos) {
+        inline_size += serialized[pos].size();
         size_t bank_index = 0;
-        while (bank_index < bank.size() && bank[bank_index].serialized != *serialized) {
+        while (bank_index < layout.distinct.size() &&
+               serialized[layout.distinct[bank_index]] != serialized[pos]) {
             ++bank_index;
         }
-        if (bank_index == bank.size()) {
-            bank.push_back(TableBankEntry{
-                .serialized = std::move(*serialized),
-                .table = table,
-            });
+        if (bank_index == layout.distinct.size()) {
+            layout.distinct.push_back(pos);
         }
-        table_indices.push_back(static_cast<uint8_t>(bank_index));
-    }
-
-    return bank;
-}
-
-[[nodiscard]] Result<void> write_inline_tables(ByteWriter& writer,
-                                               std::span<const LossyCoeffTable> tables,
-                                               int num_symbols,
-                                               std::span<const std::optional<ParametricM3>> params) {
-    writer.write_u8(static_cast<uint8_t>(CoeffTableBankMode::InlineTables));
-    for (size_t table_index = 0; table_index < tables.size(); ++table_index) {
-        const std::optional<ParametricM3> param =
-            table_index < params.size() ? params[table_index] : std::nullopt;
-        auto written = write_coefficient_table(writer, tables[table_index], num_symbols,
-                                               nullptr, param);
-        if (!written) {
-            return std::unexpected(written.error());
+        if (want_indices) {
+            layout.indices.push_back(static_cast<uint8_t>(bank_index));
         }
     }
-    return {};
-}
 
-[[nodiscard]] Result<void> write_bank_tables(ByteWriter& writer,
-                                             std::span<const TableBankEntry> bank,
-                                             CoeffTableBankMode mode,
-                                             std::span<const uint8_t> indices) {
-    writer.write_u8(static_cast<uint8_t>(mode));
-    if (mode == CoeffTableBankMode::SingleTable) {
-        writer.write_bytes(bank.front().serialized);
-        return {};
-    }
-
-    writer.write_u8(static_cast<uint8_t>(bank.size()));
-    for (const auto& entry : bank) {
-        writer.write_bytes(entry.serialized);
-    }
-
-    if (mode == CoeffTableBankMode::PackedBitIndices ||
-        mode == CoeffTableBankMode::PackedTwoBitIndices ||
-        mode == CoeffTableBankMode::PackedNibbleIndices) {
-        const uint8_t bits_per_index =
-            mode == CoeffTableBankMode::PackedBitIndices ? 1u :
-            mode == CoeffTableBankMode::PackedTwoBitIndices ? 2u : 4u;
-        auto packed = pack_fixed_width_indices(indices, bits_per_index);
-        if (!packed) {
-            return std::unexpected(packed.error());
+    layout.mode = CoeffTableBankMode::InlineTables;
+    layout.size = inline_size;
+    const auto consider = [&layout](CoeffTableBankMode mode, size_t size) {
+        if (size < layout.size) {
+            layout.mode = mode;
+            layout.size = size;
         }
-        writer.write_bytes(*packed);
-        return {};
+    };
+    if (layout.distinct.size() == 1) {
+        consider(CoeffTableBankMode::SingleTable,
+                 1u + serialized[layout.distinct.front()].size());
     }
-
-    writer.write_bytes(indices);
-    return {};
+    size_t bank_payload_size = 2u;
+    for (size_t pos : layout.distinct) {
+        bank_payload_size += serialized[pos].size();
+    }
+    if (layout.distinct.size() <= 2u) {
+        consider(CoeffTableBankMode::PackedBitIndices,
+                 bank_payload_size + packed_index_bytes(serialized.size(), 1u));
+    }
+    if (layout.distinct.size() <= 4u) {
+        consider(CoeffTableBankMode::PackedTwoBitIndices,
+                 bank_payload_size + packed_index_bytes(serialized.size(), 2u));
+    }
+    if (layout.distinct.size() <= 16u) {
+        consider(CoeffTableBankMode::PackedNibbleIndices,
+                 bank_payload_size + packed_index_bytes(serialized.size(), 4u));
+    }
+    if (layout.distinct.size() <= 255u) {
+        consider(CoeffTableBankMode::RawByteIndices, bank_payload_size + serialized.size());
+    }
+    return layout;
 }
 
 [[nodiscard]] Result<std::vector<TableBankEntry>> read_bank_entries(ByteReader& reader,
@@ -216,7 +187,7 @@ struct TableBankEntry {
         if (!table) {
             return std::unexpected(table.error());
         }
-        auto serialized = serialize_table(*table, num_symbols);
+        auto serialized = serialize_coefficient_table(*table, num_symbols);
         if (!serialized) {
             return std::unexpected(serialized.error());
         }
@@ -244,6 +215,11 @@ struct TableBankEntry {
 
 }
 
+size_t serialized_coefficient_table_bank_size(
+    std::span<const std::vector<uint8_t>> serialized_tables) {
+    return bank_layout(serialized_tables, /*want_indices=*/false).size;
+}
+
 Result<void> write_coefficient_table_bank(ByteWriter& writer,
                                           std::span<const LossyCoeffTable> tables,
                                           int num_symbols,
@@ -256,65 +232,51 @@ Result<void> write_coefficient_table_bank(ByteWriter& writer,
                                      "coefficient table bank params must align with tables"});
     }
 
-    std::vector<uint8_t> table_indices;
-    size_t inline_size = 0;
-    auto bank = build_table_bank(tables, num_symbols, params, table_indices, inline_size);
-    if (!bank) {
-        return std::unexpected(bank.error());
-    }
-
-    CoeffTableBankMode best_mode = CoeffTableBankMode::InlineTables;
-    size_t best_size = inline_size;
-
-    if (bank->size() == 1) {
-        const size_t single_size = 1u + bank->front().serialized.size();
-        if (single_size < best_size) {
-            best_mode = CoeffTableBankMode::SingleTable;
-            best_size = single_size;
+    // Serialize each position once; the layout choice and the bytes
+    // written both come from these entries (no re-serialization).
+    std::vector<std::vector<uint8_t>> serialized;
+    serialized.reserve(tables.size());
+    for (size_t pos = 0; pos < tables.size(); ++pos) {
+        const std::optional<ParametricM3> param =
+            pos < params.size() ? params[pos] : std::nullopt;
+        auto bytes = serialize_coefficient_table(tables[pos], num_symbols, param);
+        if (!bytes) {
+            return std::unexpected(bytes.error());
         }
+        serialized.push_back(std::move(*bytes));
     }
+    const BankLayout layout = bank_layout(serialized, /*want_indices=*/true);
 
-    size_t bank_payload_size = 2u;
-    for (const auto& entry : *bank) {
-        bank_payload_size += entry.serialized.size();
-    }
-
-    if (bank->size() <= 2u) {
-        const size_t bit_size = bank_payload_size + packed_index_bytes(table_indices.size(), 1u);
-        if (bit_size < best_size) {
-            best_mode = CoeffTableBankMode::PackedBitIndices;
-            best_size = bit_size;
+    writer.write_u8(static_cast<uint8_t>(layout.mode));
+    if (layout.mode == CoeffTableBankMode::InlineTables) {
+        for (const auto& bytes : serialized) {
+            writer.write_bytes(bytes);
         }
+        return {};
     }
-
-    if (bank->size() <= 4u) {
-        const size_t two_bit_size = bank_payload_size + packed_index_bytes(table_indices.size(), 2u);
-        if (two_bit_size < best_size) {
-            best_mode = CoeffTableBankMode::PackedTwoBitIndices;
-            best_size = two_bit_size;
+    if (layout.mode == CoeffTableBankMode::SingleTable) {
+        writer.write_bytes(serialized[layout.distinct.front()]);
+        return {};
+    }
+    writer.write_u8(static_cast<uint8_t>(layout.distinct.size()));
+    for (size_t pos : layout.distinct) {
+        writer.write_bytes(serialized[pos]);
+    }
+    if (layout.mode == CoeffTableBankMode::PackedBitIndices ||
+        layout.mode == CoeffTableBankMode::PackedTwoBitIndices ||
+        layout.mode == CoeffTableBankMode::PackedNibbleIndices) {
+        const uint8_t bits_per_index =
+            layout.mode == CoeffTableBankMode::PackedBitIndices ? 1u :
+            layout.mode == CoeffTableBankMode::PackedTwoBitIndices ? 2u : 4u;
+        auto packed = pack_fixed_width_indices(layout.indices, bits_per_index);
+        if (!packed) {
+            return std::unexpected(packed.error());
         }
+        writer.write_bytes(*packed);
+        return {};
     }
-
-    if (bank->size() <= 16u) {
-        const size_t nibble_size = bank_payload_size + packed_index_bytes(table_indices.size(), 4u);
-        if (nibble_size < best_size) {
-            best_mode = CoeffTableBankMode::PackedNibbleIndices;
-            best_size = nibble_size;
-        }
-    }
-
-    if (bank->size() <= 255u) {
-        const size_t byte_size = bank_payload_size + table_indices.size();
-        if (byte_size < best_size) {
-            best_mode = CoeffTableBankMode::RawByteIndices;
-            best_size = byte_size;
-        }
-    }
-
-    if (best_mode == CoeffTableBankMode::InlineTables) {
-        return write_inline_tables(writer, tables, num_symbols, params);
-    }
-    return write_bank_tables(writer, *bank, best_mode, table_indices);
+    writer.write_bytes(layout.indices);
+    return {};
 }
 
 Result<std::vector<LossyCoeffTable>> read_coefficient_table_bank(ByteReader& reader,
