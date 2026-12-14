@@ -33,6 +33,17 @@ enum class CoeffTableEncoding : uint8_t {
 
 using LossyCoeffTable = RansTable<RANS_PRECISION_BITS>;
 
+// #sa: byte count write_coefficient_table would emit, computed
+// without serializing (feeds RDO size decisions).
+[[nodiscard]] Result<size_t> serialized_coefficient_table_size(
+    const LossyCoeffTable& table,
+    int num_symbols,
+    const LossyCoeffTable* previous_table = nullptr,
+    const std::optional<ParametricM3> params = std::nullopt);
+[[nodiscard]] Result<std::vector<uint8_t>> serialize_coefficient_table(
+    const LossyCoeffTable& table,
+    int num_symbols,
+    const std::optional<ParametricM3> params = std::nullopt);
 [[nodiscard]] Result<void> write_coefficient_table(ByteWriter& writer,
                                                    const LossyCoeffTable& table,
                                                    int num_symbols,

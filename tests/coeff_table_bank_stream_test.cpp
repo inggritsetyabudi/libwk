@@ -393,3 +393,64 @@ TEST(CoeffTableBankStreamTest, ParametricEntriesShareOneBankEntryWhenParamsMatch
     const std::array<LossyCoeffTable, 4> expected = {fitted0, fitted0, fitted2, tables[3]};
     expect_tables_equal(*parsed, expected);
 }
+
+// #sa: bank size from pre-serialized entries must match the writer,
+// for every bank mode (inline/single/packed/raw) and parametric mixes.
+TEST(CoeffTableBankStreamTest, SerializedBankSizeMatchesWriter) {
+    const auto a = make_table({{3, 1}});
+    const auto b = make_table({{8, 3}, {9, 5}, {10, 9}, {11, 4}});
+    const auto c = make_table({{1, 7}, {17, 5}, {31, 2}});
+    const auto d = make_table({{0, 2}, {5, 2}, {30, 2}});
+    const auto e = make_table({{2, 9}, {4, 1}, {28, 3}});
+    const std::vector<std::vector<LossyCoeffTable>> banks = {
+        {},
+        {a},
+        {a, a, a, a},
+        {a, b},
+        {a, b, a, b, a, b, a, b},
+        {a, b, c, d, a, b, c, d},
+        {a, b, c, d, e, a, b, c, d, e, a, b, c, d, e, a, b},
+        {a, b, c, d, e},
+    };
+    for (const auto& tables : banks) {
+        ByteWriter writer;
+        ASSERT_TRUE(write_coefficient_table_bank(writer, tables, kNumSymbols).has_value());
+        std::vector<std::vector<uint8_t>> serialized;
+        for (const auto& table : tables) {
+            auto bytes = serialize_coefficient_table(table, kNumSymbols, std::nullopt);
+            ASSERT_TRUE(bytes.has_value()) << bytes.error().message;
+            serialized.push_back(std::move(*bytes));
+        }
+        EXPECT_EQ(serialized_coefficient_table_bank_size(serialized), writer.size())
+            << "bank of " << tables.size();
+        // One entry swapped (the cluster-candidate trial shape): size
+        // from the cached bytes with one replacement still matches.
+        if (tables.size() >= 2) {
+            auto trial = tables;
+            trial[0] = tables[1];
+            ByteWriter trial_writer;
+            ASSERT_TRUE(write_coefficient_table_bank(trial_writer, trial, kNumSymbols).has_value());
+            auto trial_serialized = serialized;
+            trial_serialized[0] = serialized[1];
+            EXPECT_EQ(serialized_coefficient_table_bank_size(trial_serialized),
+                      trial_writer.size());
+        }
+    }
+    // Parametric mix: serialized entries are the 8-byte fitted forms.
+    const auto counts0 = wide_counts();
+    const auto params0 = fit_parametric_m3(counts0, /*limit=*/31, /*split=*/true);
+    ASSERT_TRUE(params0.has_value());
+    const std::array<LossyCoeffTable, 4> tables = {
+        table_from_counts(counts0), table_from_counts(counts0), b, b};
+    const std::array<std::optional<ParametricM3>, 4> params = {
+        params0, params0, std::nullopt, std::nullopt};
+    ByteWriter writer;
+    ASSERT_TRUE(write_coefficient_table_bank(writer, tables, kNumSymbols, params).has_value());
+    std::vector<std::vector<uint8_t>> serialized;
+    for (size_t i = 0; i < tables.size(); ++i) {
+        auto bytes = serialize_coefficient_table(tables[i], kNumSymbols, params[i]);
+        ASSERT_TRUE(bytes.has_value());
+        serialized.push_back(std::move(*bytes));
+    }
+    EXPECT_EQ(serialized_coefficient_table_bank_size(serialized), writer.size());
+}

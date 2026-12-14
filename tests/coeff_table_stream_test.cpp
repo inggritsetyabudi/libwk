@@ -224,3 +224,57 @@ TEST(CoeffTableStreamTest, RejectsUnknownEncoding) {
     EXPECT_FALSE(parsed.has_value());
     EXPECT_EQ(parsed.error().code, ErrorCode::RansError);
 }
+
+// #sa: serialized size must match the writer byte count exactly, for
+// every encoding the writer can pick (the size feeds RDO decisions).
+TEST(CoeffTableStreamTest, SerializedSizeMatchesWriter) {
+    struct Case {
+        LossyCoeffTable table;
+        int num_symbols;
+        const LossyCoeffTable* previous;
+    };
+    const auto single = make_table({{3, 1}}, 8);
+    const auto dense_u16 = make_table({{8, 1}, {9, 1}}, 32);
+    const auto sparse_u16 = make_table({{1, 1}, {17, 1}, {31, 1}}, 32);
+    const auto prev = make_table({{3, 1000}, {101, 1000}, {205, 1000}, {411, 1000}}, 512);
+    const auto delta = make_table({{3, 900}, {101, 1100}, {205, 1000}, {411, 1000}}, 512);
+    const auto wide = make_table({{0, 5}, {700, 3}, {2048, 2}}, 2049);
+    std::vector<uint32_t> dense_counts(64, 0);
+    for (int i = 8; i < 28; ++i) dense_counts[static_cast<size_t>(i)] = 1;
+    LossyCoeffTable dense_u8;
+    dense_u8.build_from_counts(dense_counts.data(), 64);
+    std::vector<uint32_t> sparse_counts(256, 0);
+    for (int i = 0; i < 256; i += 15) sparse_counts[static_cast<size_t>(i)] = 1;
+    LossyCoeffTable sparse_u8;
+    sparse_u8.build_from_counts(sparse_counts.data(), 256);
+
+    const std::vector<Case> cases = {
+        {single, 8, nullptr}, {dense_u16, 32, nullptr}, {sparse_u16, 32, nullptr},
+        {dense_u8, 64, nullptr}, {sparse_u8, 256, nullptr}, {wide, 2049, nullptr},
+        {delta, 512, &prev}, {prev, 512, &prev}, {delta, 512, nullptr},
+    };
+    for (const auto& c : cases) {
+        ByteWriter writer;
+        ASSERT_TRUE(write_coefficient_table(writer, c.table, c.num_symbols, c.previous).has_value());
+        const auto size = serialized_coefficient_table_size(c.table, c.num_symbols, c.previous);
+        ASSERT_TRUE(size.has_value()) << size.error().message;
+        EXPECT_EQ(*size, writer.size());
+        const auto bytes = serialize_coefficient_table(c.table, c.num_symbols, std::nullopt);
+        ASSERT_TRUE(bytes.has_value()) << bytes.error().message;
+        ByteWriter plain;
+        ASSERT_TRUE(write_coefficient_table(plain, c.table, c.num_symbols).has_value());
+        EXPECT_EQ(*bytes, plain.finish());
+    }
+    // Parametric entry: fixed 8 bytes regardless of the table.
+    const ParametricM3 params{/*z_q=*/10, /*p1_q=*/20, /*r_q=*/3, /*max_mag=*/100};
+    ByteWriter writer;
+    ASSERT_TRUE(write_coefficient_table(writer, wide, 2049, nullptr, params).has_value());
+    const auto size = serialized_coefficient_table_size(wide, 2049, nullptr, params);
+    ASSERT_TRUE(size.has_value());
+    EXPECT_EQ(*size, writer.size());
+    EXPECT_EQ(*size, 8u);
+    // Errors mirror the writer.
+    EXPECT_FALSE(serialized_coefficient_table_size(wide, 0).has_value());
+    LossyCoeffTable empty;
+    EXPECT_FALSE(serialized_coefficient_table_size(empty, 8).has_value());
+}

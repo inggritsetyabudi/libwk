@@ -198,39 +198,6 @@ struct CoeffContextAnalysis {
     return kCoefficientSignModeRawPacked;
 }
 
-[[nodiscard]] Result<size_t> serialized_coeff_context_stream_size(
-    const EncodedCoeffContextStream& stream,
-    const LossyCoeffTable& table,
-    const SymbolCoding& coding,
-    const LossyCoeffStreamConfig& config) {
-    ByteWriter writer;
-    auto written = write_coeff_context_stream(writer, stream, table, coding, config);
-    if (!written) {
-        return std::unexpected(written.error());
-    }
-    return writer.size();
-}
-
-[[nodiscard]] Result<size_t> serialized_lossy_coeff_table_size(const LossyCoeffTable& table,
-                                                               int num_symbols,
-                                                               const LossyCoeffStreamConfig& config,
-                                                               const LossyCoeffTable* previous_table) {
-    ByteWriter writer;
-    auto written = write_lossy_coeff_table(writer, table, num_symbols, config, previous_table);
-    if (!written) {
-        return std::unexpected(written.error());
-    }
-    return writer.size();
-}
-
-[[nodiscard]] LossyCoeffTable make_single_symbol_table(const SymbolCoding& coding) {
-    std::vector<uint32_t> counts(static_cast<size_t>(coding.num_symbols), 0);
-    counts[static_cast<size_t>(coding.split_magnitude_signs ? 0 : coding.offset)] = 1;
-    LossyCoeffTable table;
-    table.build_from_counts(counts.data(), coding.num_symbols);
-    return table;
-}
-
 [[nodiscard]] std::optional<int> single_symbol_from_table(const LossyCoeffTable& table,
                                                           int num_symbols) {
     int symbol_index = -1;
@@ -248,6 +215,66 @@ struct CoeffContextAnalysis {
         return std::nullopt;
     }
     return symbol_index;
+}
+
+// #sa: serialized stream size computed arithmetically; mirrors
+// write_coeff_context_stream byte for byte.
+[[nodiscard]] size_t coeff_context_stream_size(const EncodedCoeffContextStream& stream,
+                                               const LossyCoeffTable& table,
+                                               const SymbolCoding& coding,
+                                               const LossyCoeffStreamConfig& config) {
+    size_t size = 0;
+    if (stream.use_significance_map && stream.active_blocks > 0) {
+        size += stream.presence_bytes.size();
+    }
+    if (stream.nonzero_count == 0) {
+        if (!stream.use_significance_map) {
+            size += sizeof(uint32_t);
+        }
+        return size;
+    }
+    const bool elide_rans_stream = config.elide_single_symbol_streams &&
+        single_symbol_from_table(table, coding.num_symbols).has_value();
+    if (!elide_rans_stream) {
+        size += sizeof(uint32_t) + stream.rans_bytes.size();
+    }
+    size += stream.sign_bits.size();
+    return size;
+}
+
+[[nodiscard]] Result<size_t> serialized_lossy_coeff_table_size(const LossyCoeffTable& table,
+                                                               int num_symbols,
+                                                               const LossyCoeffStreamConfig& config,
+                                                               const LossyCoeffTable* previous_table) {
+    if (config.adaptive_coefficient_tables) {
+        return serialized_coefficient_table_size(table, num_symbols, previous_table);
+    }
+    // Legacy dense u16 range (write_legacy_coeff_table).
+    int first_nonzero = -1;
+    int last_nonzero = -1;
+    for (int symbol = 0; symbol < num_symbols; ++symbol) {
+        if (table.symbol(symbol).freq == 0) {
+            continue;
+        }
+        if (first_nonzero < 0) {
+            first_nonzero = symbol;
+        }
+        last_nonzero = symbol;
+    }
+    if (first_nonzero < 0) {
+        return std::unexpected(
+            Error{ErrorCode::InvalidParameter, "coefficient table must contain at least one symbol"});
+    }
+    return 2u * sizeof(uint16_t) +
+           static_cast<size_t>(last_nonzero - first_nonzero + 1) * sizeof(uint16_t);
+}
+
+[[nodiscard]] LossyCoeffTable make_single_symbol_table(const SymbolCoding& coding) {
+    std::vector<uint32_t> counts(static_cast<size_t>(coding.num_symbols), 0);
+    counts[static_cast<size_t>(coding.split_magnitude_signs ? 0 : coding.offset)] = 1;
+    LossyCoeffTable table;
+    table.build_from_counts(counts.data(), coding.num_symbols);
+    return table;
 }
 
 [[nodiscard]] Result<void> write_legacy_coeff_table(ByteWriter& writer,
@@ -339,7 +366,7 @@ struct CoeffContextAnalysis {
 
     if (coding.split_magnitude_signs) {
         std::vector<uint8_t> signs;
-        signs.reserve(blocks.size());
+        signs.reserve(analysis.nonzero_count);
         for (size_t block_index = 0; block_index < blocks.size(); ++block_index) {
             if (spans[block_index] <= coeff_index) {
                 continue;
@@ -1159,63 +1186,122 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
     return distance;
 }
 
-[[nodiscard]] std::vector<size_t> collect_table_cluster_candidates(
-    std::span<const LossyCoeffTable> tables,
-    size_t current_index,
-    int num_symbols) {
-    struct Candidate {
-        size_t index = 0;
-        uint64_t distance = 0;
-    };
-
-    std::vector<Candidate> candidates;
-    candidates.reserve(tables.size());
-    for (size_t candidate_index = 0; candidate_index < tables.size(); ++candidate_index) {
-        if (candidate_index == current_index) {
-            continue;
-        }
-        if (same_coeff_table(tables[current_index], tables[candidate_index], num_symbols)) {
-            continue;
-        }
-
-        bool already_listed = false;
-        for (const Candidate& candidate : candidates) {
-            if (same_coeff_table(tables[candidate.index], tables[candidate_index], num_symbols)) {
-                already_listed = true;
-                break;
-            }
-        }
-        if (already_listed) {
-            continue;
-        }
-
-        candidates.push_back(Candidate{
-            .index = candidate_index,
-            .distance = coeff_table_distance(tables[current_index],
-                                             tables[candidate_index],
-                                             num_symbols),
-        });
+[[nodiscard]] uint64_t coeff_table_hash(const LossyCoeffTable& table, int num_symbols) {
+    uint64_t hash = 1469598103934665603ull ^ static_cast<uint64_t>(num_symbols);
+    for (int symbol = 0; symbol < num_symbols; ++symbol) {
+        hash ^= table.symbol(symbol).freq;
+        hash *= 1099511628211ull;
     }
-
-    std::sort(candidates.begin(), candidates.end(),
-              [](const Candidate& lhs, const Candidate& rhs) {
-                  if (lhs.distance != rhs.distance) {
-                      return lhs.distance < rhs.distance;
-                  }
-                  return lhs.index < rhs.index;
-              });
-
-    if (candidates.size() > kTableClusterCandidateLimit) {
-        candidates.resize(kTableClusterCandidateLimit);
-    }
-
-    std::vector<size_t> indices;
-    indices.reserve(candidates.size());
-    for (const Candidate& candidate : candidates) {
-        indices.push_back(candidate.index);
-    }
-    return indices;
+    return hash;
 }
+
+// #sa: per-position table hash + pairwise distance cache for cluster
+// candidate collection. Equality is hash-gated but verified exactly;
+// distances are exact and cached until a position's table changes.
+// Candidate order and tie-breaking match the uncached collection.
+struct TableCandidateCache {
+    int num_symbols = 0;
+    std::vector<uint64_t> hashes;
+    std::vector<uint64_t> distances;
+    std::vector<char> distance_valid;
+
+    void init(std::span<const LossyCoeffTable> tables, int symbols) {
+        num_symbols = symbols;
+        hashes.clear();
+        hashes.reserve(tables.size());
+        for (const auto& table : tables) {
+            hashes.push_back(coeff_table_hash(table, num_symbols));
+        }
+        distances.assign(tables.size() * tables.size(), 0);
+        distance_valid.assign(tables.size() * tables.size(), 0);
+    }
+
+    void invalidate(size_t pos) {
+        const size_t n = hashes.size();
+        for (size_t i = 0; i < n; ++i) {
+            distance_valid[pos * n + i] = 0;
+            distance_valid[i * n + pos] = 0;
+        }
+    }
+
+    // Position pos now holds the same table as source_pos.
+    void set_from(size_t pos, size_t source_pos) {
+        if (pos == source_pos) {
+            return;
+        }
+        hashes[pos] = hashes[source_pos];
+        invalidate(pos);
+    }
+
+    [[nodiscard]] bool same_table(std::span<const LossyCoeffTable> tables,
+                                  size_t lhs,
+                                  size_t rhs) const {
+        return hashes[lhs] == hashes[rhs] &&
+               same_coeff_table(tables[lhs], tables[rhs], num_symbols);
+    }
+
+    [[nodiscard]] uint64_t distance(std::span<const LossyCoeffTable> tables,
+                                    size_t lhs,
+                                    size_t rhs) {
+        const size_t n = hashes.size();
+        const size_t key = lhs * n + rhs;
+        if (!distance_valid[key]) {
+            const uint64_t value =
+                coeff_table_distance(tables[lhs], tables[rhs], num_symbols);
+            distances[key] = value;
+            distances[rhs * n + lhs] = value;
+            distance_valid[key] = 1;
+            distance_valid[rhs * n + lhs] = 1;
+        }
+        return distances[key];
+    }
+
+    [[nodiscard]] std::vector<size_t> candidates(std::span<const LossyCoeffTable> tables,
+                                                 size_t current_index) {
+        struct Candidate {
+            size_t index = 0;
+            uint64_t distance = 0;
+        };
+        std::vector<Candidate> found;
+        found.reserve(tables.size());
+        for (size_t candidate_index = 0; candidate_index < tables.size(); ++candidate_index) {
+            if (candidate_index == current_index ||
+                same_table(tables, current_index, candidate_index)) {
+                continue;
+            }
+            bool already_listed = false;
+            for (const Candidate& candidate : found) {
+                if (same_table(tables, candidate.index, candidate_index)) {
+                    already_listed = true;
+                    break;
+                }
+            }
+            if (already_listed) {
+                continue;
+            }
+            found.push_back(Candidate{
+                .index = candidate_index,
+                .distance = distance(tables, current_index, candidate_index),
+            });
+        }
+        std::sort(found.begin(), found.end(),
+                  [](const Candidate& lhs, const Candidate& rhs) {
+                      if (lhs.distance != rhs.distance) {
+                          return lhs.distance < rhs.distance;
+                      }
+                      return lhs.index < rhs.index;
+                  });
+        if (found.size() > kTableClusterCandidateLimit) {
+            found.resize(kTableClusterCandidateLimit);
+        }
+        std::vector<size_t> indices;
+        indices.reserve(found.size());
+        for (const Candidate& candidate : found) {
+            indices.push_back(candidate.index);
+        }
+        return indices;
+    }
+};
 
 [[nodiscard]] bool table_supports_counts(const LossyCoeffTable& table,
                                          std::span<const uint32_t> counts) {
@@ -1230,52 +1316,99 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
     return true;
 }
 
-[[nodiscard]] Result<size_t> serialized_plane_bank_payload_size(
+// #sa: cached serialized bank payload size. Holds each position's
+// serialized table bytes and stream size once; a trial (cluster
+// candidate, pooled band, parametric group) overrides only the
+// positions it changes instead of re-serializing the whole bank and
+// copying every stream per candidate.
+struct PayloadOverride {
+    size_t pos = 0;
+    std::vector<uint8_t> table_bytes;
+    size_t stream_size = 0;
+};
+
+struct BankPayloadCache {
+    std::vector<std::vector<uint8_t>> table_bytes;
+    std::vector<size_t> stream_sizes;
+    size_t stream_total = 0;
+
+    [[nodiscard]] size_t total() const {
+        return serialized_coefficient_table_bank_size(table_bytes) + stream_total;
+    }
+
+    void set_stream_size(size_t pos, size_t size) {
+        stream_total = stream_total - stream_sizes[pos] + size;
+        stream_sizes[pos] = size;
+    }
+
+    [[nodiscard]] size_t trial_total(std::span<const PayloadOverride> overrides) const {
+        std::vector<std::vector<uint8_t>> trial_bytes = table_bytes;
+        size_t trial_stream_total = stream_total;
+        for (const auto& override_entry : overrides) {
+            trial_bytes[override_entry.pos] = override_entry.table_bytes;
+            trial_stream_total = trial_stream_total - stream_sizes[override_entry.pos] +
+                                 override_entry.stream_size;
+        }
+        return serialized_coefficient_table_bank_size(trial_bytes) + trial_stream_total;
+    }
+
+    void apply(std::span<PayloadOverride> overrides) {
+        for (auto& override_entry : overrides) {
+            table_bytes[override_entry.pos] = std::move(override_entry.table_bytes);
+            set_stream_size(override_entry.pos, override_entry.stream_size);
+        }
+    }
+};
+
+[[nodiscard]] Result<BankPayloadCache> make_plane_bank_cache(
     std::span<const LossyCoeffTable> tables,
     std::span<const EncodedCoeffContextStream> streams,
     const SymbolCoding& coding,
     const LossyCoeffStreamConfig& config,
     std::span<const std::optional<ParametricM3>> params = {}) {
-    ByteWriter writer;
-    auto bank_result = write_coefficient_table_bank(writer, tables, coding.num_symbols, params);
-    if (!bank_result) {
-        return std::unexpected(bank_result.error());
-    }
-    for (size_t context_index = 0; context_index < tables.size(); ++context_index) {
-        auto stream_result = write_coeff_context_stream(writer, streams[context_index],
-                                                        tables[context_index], coding, config);
-        if (!stream_result) {
-            return std::unexpected(stream_result.error());
+    BankPayloadCache cache;
+    cache.table_bytes.reserve(tables.size());
+    cache.stream_sizes.reserve(tables.size());
+    for (size_t pos = 0; pos < tables.size(); ++pos) {
+        const std::optional<ParametricM3> param =
+            pos < params.size() ? params[pos] : std::nullopt;
+        auto bytes = serialize_coefficient_table(tables[pos], coding.num_symbols, param);
+        if (!bytes) {
+            return std::unexpected(bytes.error());
         }
+        cache.table_bytes.push_back(std::move(*bytes));
+        const size_t size = coeff_context_stream_size(streams[pos], tables[pos], coding, config);
+        cache.stream_sizes.push_back(size);
+        cache.stream_total += size;
     }
-    return writer.size();
+    return cache;
 }
 
-[[nodiscard]] Result<size_t> serialized_chroma_bank_payload_size(
+[[nodiscard]] Result<BankPayloadCache> make_chroma_bank_cache(
     std::span<const LossyCoeffTable> tables,
     std::span<const EncodedCoeffContextStream> cb_streams,
     std::span<const EncodedCoeffContextStream> cr_streams,
     const SymbolCoding& coding,
     const LossyCoeffStreamConfig& config,
     std::span<const std::optional<ParametricM3>> params = {}) {
-    ByteWriter writer;
-    auto bank_result = write_coefficient_table_bank(writer, tables, coding.num_symbols, params);
-    if (!bank_result) {
-        return std::unexpected(bank_result.error());
-    }
-    for (size_t context_index = 0; context_index < tables.size(); ++context_index) {
-        auto cb_result = write_coeff_context_stream(writer, cb_streams[context_index],
-                                                    tables[context_index], coding, config);
-        if (!cb_result) {
-            return std::unexpected(cb_result.error());
+    BankPayloadCache cache;
+    cache.table_bytes.reserve(tables.size());
+    cache.stream_sizes.reserve(tables.size());
+    for (size_t pos = 0; pos < tables.size(); ++pos) {
+        const std::optional<ParametricM3> param =
+            pos < params.size() ? params[pos] : std::nullopt;
+        auto bytes = serialize_coefficient_table(tables[pos], coding.num_symbols, param);
+        if (!bytes) {
+            return std::unexpected(bytes.error());
         }
-        auto cr_result = write_coeff_context_stream(writer, cr_streams[context_index],
-                                                    tables[context_index], coding, config);
-        if (!cr_result) {
-            return std::unexpected(cr_result.error());
-        }
+        cache.table_bytes.push_back(std::move(*bytes));
+        const size_t size =
+            coeff_context_stream_size(cb_streams[pos], tables[pos], coding, config) +
+            coeff_context_stream_size(cr_streams[pos], tables[pos], coding, config);
+        cache.stream_sizes.push_back(size);
+        cache.stream_total += size;
     }
-    return writer.size();
+    return cache;
 }
 
 // Pooled-band variant (plane): re-encode every active position with its
@@ -1294,17 +1427,19 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
     std::span<EncodedCoeffContextStream> streams,
     const SymbolCoding& coding,
     const LossyCoeffStreamConfig& config,
+    BankPayloadCache& cache,
     size_t& best_payload_size) {
     const std::vector<LossyCoeffTable> band_tables =
         build_plane_band_tables(blocks, spans, streams, coding);
-    std::vector<LossyCoeffTable> trial_tables(tables.begin(), tables.end());
-    std::vector<EncodedCoeffContextStream> trial_streams(streams.begin(), streams.end());
+    std::vector<std::optional<std::vector<uint8_t>>> band_bytes(band_tables.size());
+    std::vector<PayloadOverride> overrides;
+    std::vector<std::pair<size_t, EncodedCoeffContextStream>> new_streams;
     for (size_t pos = 0; pos < tables.size(); ++pos) {
         if (streams[pos].active_blocks == 0) {
             continue;
         }
-        const LossyCoeffTable& band_table =
-            band_tables[static_cast<size_t>(coeff_band_of(static_cast<int>(pos)))];
+        const size_t band = static_cast<size_t>(coeff_band_of(static_cast<int>(pos)));
+        const LossyCoeffTable& band_table = band_tables[band];
         if (same_coeff_table(tables[pos], band_table, coding.num_symbols)) {
             continue;
         }
@@ -1321,20 +1456,29 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
         if (!trial_stream) {
             return std::unexpected(trial_stream.error());
         }
-        trial_tables[pos] = band_table;
-        trial_streams[pos] = std::move(*trial_stream);
-    }
-    auto trial_size =
-        serialized_plane_bank_payload_size(trial_tables, trial_streams, coding, config);
-    if (!trial_size) {
-        return std::unexpected(trial_size.error());
-    }
-    if (*trial_size < best_payload_size) {
-        for (size_t pos = 0; pos < tables.size(); ++pos) {
-            tables[pos] = trial_tables[pos];
-            streams[pos] = trial_streams[pos];
+        if (!band_bytes[band]) {
+            auto bytes = serialize_coefficient_table(band_table, coding.num_symbols);
+            if (!bytes) {
+                return std::unexpected(bytes.error());
+            }
+            band_bytes[band] = std::move(*bytes);
         }
-        best_payload_size = *trial_size;
+        overrides.push_back(PayloadOverride{
+            .pos = pos,
+            .table_bytes = *band_bytes[band],
+            .stream_size = coeff_context_stream_size(*trial_stream, band_table, coding, config),
+        });
+        new_streams.emplace_back(pos, std::move(*trial_stream));
+    }
+    const size_t trial_size = cache.trial_total(overrides);
+    if (trial_size < best_payload_size) {
+        for (auto& [pos, stream] : new_streams) {
+            tables[pos] =
+                band_tables[static_cast<size_t>(coeff_band_of(static_cast<int>(pos)))];
+            streams[pos] = std::move(stream);
+        }
+        cache.apply(overrides);
+        best_payload_size = trial_size;
         return true;
     }
     return false;
@@ -1351,18 +1495,24 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
     std::span<EncodedCoeffContextStream> cr_streams,
     const SymbolCoding& coding,
     const LossyCoeffStreamConfig& config,
+    BankPayloadCache& cache,
     size_t& best_payload_size) {
     const std::vector<LossyCoeffTable> band_tables =
         build_chroma_band_tables(cb_blocks, cr_blocks, spans, cb_streams, coding);
-    std::vector<LossyCoeffTable> trial_tables(tables.begin(), tables.end());
-    std::vector<EncodedCoeffContextStream> trial_cb_streams(cb_streams.begin(), cb_streams.end());
-    std::vector<EncodedCoeffContextStream> trial_cr_streams(cr_streams.begin(), cr_streams.end());
+    std::vector<std::optional<std::vector<uint8_t>>> band_bytes(band_tables.size());
+    std::vector<PayloadOverride> overrides;
+    struct NewStreams {
+        size_t pos;
+        EncodedCoeffContextStream cb;
+        EncodedCoeffContextStream cr;
+    };
+    std::vector<NewStreams> new_streams;
     for (size_t pos = 0; pos < tables.size(); ++pos) {
         if (cb_streams[pos].active_blocks == 0) {
             continue;
         }
-        const LossyCoeffTable& band_table =
-            band_tables[static_cast<size_t>(coeff_band_of(static_cast<int>(pos)))];
+        const size_t band = static_cast<size_t>(coeff_band_of(static_cast<int>(pos)));
+        const LossyCoeffTable& band_table = band_tables[band];
         if (same_coeff_table(tables[pos], band_table, coding.num_symbols)) {
             continue;
         }
@@ -1388,22 +1538,32 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
         if (!trial_cr_stream) {
             return std::unexpected(trial_cr_stream.error());
         }
-        trial_tables[pos] = band_table;
-        trial_cb_streams[pos] = std::move(*trial_cb_stream);
-        trial_cr_streams[pos] = std::move(*trial_cr_stream);
-    }
-    auto trial_size = serialized_chroma_bank_payload_size(trial_tables, trial_cb_streams,
-                                                          trial_cr_streams, coding, config);
-    if (!trial_size) {
-        return std::unexpected(trial_size.error());
-    }
-    if (*trial_size < best_payload_size) {
-        for (size_t pos = 0; pos < tables.size(); ++pos) {
-            tables[pos] = trial_tables[pos];
-            cb_streams[pos] = trial_cb_streams[pos];
-            cr_streams[pos] = trial_cr_streams[pos];
+        if (!band_bytes[band]) {
+            auto bytes = serialize_coefficient_table(band_table, coding.num_symbols);
+            if (!bytes) {
+                return std::unexpected(bytes.error());
+            }
+            band_bytes[band] = std::move(*bytes);
         }
-        best_payload_size = *trial_size;
+        overrides.push_back(PayloadOverride{
+            .pos = pos,
+            .table_bytes = *band_bytes[band],
+            .stream_size = coeff_context_stream_size(*trial_cb_stream, band_table, coding, config) +
+                           coeff_context_stream_size(*trial_cr_stream, band_table, coding, config),
+        });
+        new_streams.push_back(NewStreams{pos, std::move(*trial_cb_stream),
+                                         std::move(*trial_cr_stream)});
+    }
+    const size_t trial_size = cache.trial_total(overrides);
+    if (trial_size < best_payload_size) {
+        for (auto& entry : new_streams) {
+            tables[entry.pos] =
+                band_tables[static_cast<size_t>(coeff_band_of(static_cast<int>(entry.pos)))];
+            cb_streams[entry.pos] = std::move(entry.cb);
+            cr_streams[entry.pos] = std::move(entry.cr);
+        }
+        cache.apply(overrides);
+        best_payload_size = trial_size;
         return true;
     }
     return false;
@@ -1417,13 +1577,6 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
 // counts, and the group converts only if the total serialized payload
 // (bank + streams, measured with true rANS-coded sizes) is strictly
 // smaller. Winning-only per group: a bad fit stays a regular table.
-[[nodiscard]] std::vector<uint8_t> serialize_table_bytes(const LossyCoeffTable& table,
-                                                         int num_symbols) {
-    ByteWriter writer;
-    auto written = write_coefficient_table(writer, table, num_symbols);
-    return written ? writer.finish() : std::vector<uint8_t>{};
-}
-
 [[nodiscard]] Result<bool> try_parametric_m3_plane_tables(
     std::span<const DctBlockI16> blocks,
     std::span<const uint8_t> spans,
@@ -1432,14 +1585,17 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
     std::span<std::optional<ParametricM3>> params,
     const SymbolCoding& coding,
     const LossyCoeffStreamConfig& config,
+    BankPayloadCache& cache,
     size_t& best_payload_size) {
+    // Group keys are the cached serialized bytes of the current
+    // tables (params are all unset on entry).
     std::vector<std::vector<size_t>> groups;
     std::vector<std::vector<uint8_t>> group_keys;
     for (size_t pos = 0; pos < tables.size(); ++pos) {
         if (streams[pos].active_blocks == 0) {
             continue;
         }
-        const std::vector<uint8_t> key = serialize_table_bytes(tables[pos], coding.num_symbols);
+        const std::vector<uint8_t>& key = cache.table_bytes[pos];
         size_t group_index = 0;
         while (group_index < groups.size() && group_keys[group_index] != key) {
             ++group_index;
@@ -1471,10 +1627,14 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
         if (!table_supports_counts(fitted, pooled)) {
             continue;
         }
+        auto fitted_bytes =
+            serialize_coefficient_table(fitted, coding.num_symbols, *fitted_params);
+        if (!fitted_bytes) {
+            return std::unexpected(fitted_bytes.error());
+        }
 
-        std::vector<LossyCoeffTable> trial_tables(tables.begin(), tables.end());
-        std::vector<EncodedCoeffContextStream> trial_streams(streams.begin(), streams.end());
-        std::vector<std::optional<ParametricM3>> trial_params(params.begin(), params.end());
+        std::vector<PayloadOverride> overrides;
+        std::vector<std::pair<size_t, EncodedCoeffContextStream>> new_streams;
         for (size_t pos : group) {
             const CoeffContextAnalysis analysis = analyze_coeff_context(
                 blocks, spans, static_cast<int>(pos), streams[pos].use_significance_map);
@@ -1484,22 +1644,22 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
             if (!trial_stream) {
                 return std::unexpected(trial_stream.error());
             }
-            trial_tables[pos] = fitted;
-            trial_streams[pos] = std::move(*trial_stream);
-            trial_params[pos] = *fitted_params;
+            overrides.push_back(PayloadOverride{
+                .pos = pos,
+                .table_bytes = *fitted_bytes,
+                .stream_size = coeff_context_stream_size(*trial_stream, fitted, coding, config),
+            });
+            new_streams.emplace_back(pos, std::move(*trial_stream));
         }
-        auto trial_size = serialized_plane_bank_payload_size(trial_tables, trial_streams,
-                                                             coding, config, trial_params);
-        if (!trial_size) {
-            return std::unexpected(trial_size.error());
-        }
-        if (*trial_size < best_payload_size) {
-            for (size_t pos = 0; pos < tables.size(); ++pos) {
-                tables[pos] = trial_tables[pos];
-                streams[pos] = trial_streams[pos];
-                params[pos] = trial_params[pos];
+        const size_t trial_size = cache.trial_total(overrides);
+        if (trial_size < best_payload_size) {
+            for (auto& [pos, stream] : new_streams) {
+                tables[pos] = fitted;
+                streams[pos] = std::move(stream);
+                params[pos] = *fitted_params;
             }
-            best_payload_size = *trial_size;
+            cache.apply(overrides);
+            best_payload_size = trial_size;
             changed = true;
         }
     }
@@ -1516,6 +1676,7 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
     std::span<std::optional<ParametricM3>> params,
     const SymbolCoding& coding,
     const LossyCoeffStreamConfig& config,
+    BankPayloadCache& cache,
     size_t& best_payload_size) {
     std::vector<std::vector<size_t>> groups;
     std::vector<std::vector<uint8_t>> group_keys;
@@ -1523,7 +1684,7 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
         if (cb_streams[pos].active_blocks == 0 && cr_streams[pos].active_blocks == 0) {
             continue;
         }
-        const std::vector<uint8_t> key = serialize_table_bytes(tables[pos], coding.num_symbols);
+        const std::vector<uint8_t>& key = cache.table_bytes[pos];
         size_t group_index = 0;
         while (group_index < groups.size() && group_keys[group_index] != key) {
             ++group_index;
@@ -1557,13 +1718,19 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
         if (!table_supports_counts(fitted, pooled)) {
             continue;
         }
+        auto fitted_bytes =
+            serialize_coefficient_table(fitted, coding.num_symbols, *fitted_params);
+        if (!fitted_bytes) {
+            return std::unexpected(fitted_bytes.error());
+        }
 
-        std::vector<LossyCoeffTable> trial_tables(tables.begin(), tables.end());
-        std::vector<EncodedCoeffContextStream> trial_cb_streams(cb_streams.begin(),
-                                                                 cb_streams.end());
-        std::vector<EncodedCoeffContextStream> trial_cr_streams(cr_streams.begin(),
-                                                                 cr_streams.end());
-        std::vector<std::optional<ParametricM3>> trial_params(params.begin(), params.end());
+        std::vector<PayloadOverride> overrides;
+        struct NewStreams {
+            size_t pos;
+            EncodedCoeffContextStream cb;
+            EncodedCoeffContextStream cr;
+        };
+        std::vector<NewStreams> new_streams;
         for (size_t pos : group) {
             const CoeffContextAnalysis cb_analysis = analyze_coeff_context(
                 cb_blocks, spans, static_cast<int>(pos), cb_streams[pos].use_significance_map);
@@ -1581,24 +1748,26 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
             if (!trial_cr_stream) {
                 return std::unexpected(trial_cr_stream.error());
             }
-            trial_tables[pos] = fitted;
-            trial_cb_streams[pos] = std::move(*trial_cb_stream);
-            trial_cr_streams[pos] = std::move(*trial_cr_stream);
-            trial_params[pos] = *fitted_params;
+            overrides.push_back(PayloadOverride{
+                .pos = pos,
+                .table_bytes = *fitted_bytes,
+                .stream_size =
+                    coeff_context_stream_size(*trial_cb_stream, fitted, coding, config) +
+                    coeff_context_stream_size(*trial_cr_stream, fitted, coding, config),
+            });
+            new_streams.push_back(NewStreams{pos, std::move(*trial_cb_stream),
+                                             std::move(*trial_cr_stream)});
         }
-        auto trial_size = serialized_chroma_bank_payload_size(
-            trial_tables, trial_cb_streams, trial_cr_streams, coding, config, trial_params);
-        if (!trial_size) {
-            return std::unexpected(trial_size.error());
-        }
-        if (*trial_size < best_payload_size) {
-            for (size_t pos = 0; pos < tables.size(); ++pos) {
-                tables[pos] = trial_tables[pos];
-                cb_streams[pos] = trial_cb_streams[pos];
-                cr_streams[pos] = trial_cr_streams[pos];
-                params[pos] = trial_params[pos];
+        const size_t trial_size = cache.trial_total(overrides);
+        if (trial_size < best_payload_size) {
+            for (auto& entry : new_streams) {
+                tables[entry.pos] = fitted;
+                cb_streams[entry.pos] = std::move(entry.cb);
+                cr_streams[entry.pos] = std::move(entry.cr);
+                params[entry.pos] = *fitted_params;
             }
-            best_payload_size = *trial_size;
+            cache.apply(overrides);
+            best_payload_size = trial_size;
             changed = true;
         }
     }
@@ -1616,16 +1785,20 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
         return {};
     }
 
-    auto best_payload_size = serialized_plane_bank_payload_size(tables, streams, coding, config);
-    if (!best_payload_size) {
-        return std::unexpected(best_payload_size.error());
+    auto cache_result = make_plane_bank_cache(tables, streams, coding, config);
+    if (!cache_result) {
+        return std::unexpected(cache_result.error());
     }
+    BankPayloadCache cache = std::move(*cache_result);
+    TableCandidateCache candidate_cache;
+    candidate_cache.init(tables, coding.num_symbols);
+    size_t best_payload_size = cache.total();
 
     for (size_t pass = 0; pass < kTableClusterMaxPasses; ++pass) {
         bool changed = false;
         for (size_t context_index = 0; context_index < tables.size(); ++context_index) {
             const std::vector<size_t> candidate_indices =
-                collect_table_cluster_candidates(tables, context_index, coding.num_symbols);
+                candidate_cache.candidates(tables, context_index);
             if (candidate_indices.empty()) {
                 continue;
             }
@@ -1640,10 +1813,12 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
             const std::vector<uint32_t> counts = build_plane_counts(
                 blocks, spans, static_cast<int>(context_index), coding, use_significance_map);
 
-            const LossyCoeffTable original_table = tables[context_index];
-            const EncodedCoeffContextStream original_stream = streams[context_index];
-            LossyCoeffTable best_table = original_table;
-            EncodedCoeffContextStream best_stream = original_stream;
+            // Trial state lives in the cache; tables[context_index]
+            // itself is only overwritten once the winner is known.
+            std::vector<uint8_t> best_table_bytes = cache.table_bytes[context_index];
+            size_t best_stream_size = cache.stream_sizes[context_index];
+            size_t best_candidate = tables.size();  // original table
+            EncodedCoeffContextStream best_stream = std::move(streams[context_index]);
 
             for (size_t candidate_index : candidate_indices) {
                 if (!table_supports_counts(tables[candidate_index], counts)) {
@@ -1655,23 +1830,27 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
                 if (!candidate_stream) {
                     return std::unexpected(candidate_stream.error());
                 }
-
-                tables[context_index] = tables[candidate_index];
-                streams[context_index] = std::move(*candidate_stream);
-                auto trial_payload_size =
-                    serialized_plane_bank_payload_size(tables, streams, coding, config);
-                if (!trial_payload_size) {
-                    return std::unexpected(trial_payload_size.error());
-                }
-                if (*trial_payload_size < *best_payload_size) {
-                    *best_payload_size = *trial_payload_size;
-                    best_table = tables[context_index];
-                    best_stream = streams[context_index];
+                const size_t candidate_stream_size = coeff_context_stream_size(
+                    *candidate_stream, tables[candidate_index], coding, config);
+                cache.table_bytes[context_index] = cache.table_bytes[candidate_index];
+                cache.set_stream_size(context_index, candidate_stream_size);
+                const size_t trial_payload_size = cache.total();
+                if (trial_payload_size < best_payload_size) {
+                    best_payload_size = trial_payload_size;
+                    best_candidate = candidate_index;
+                    best_table_bytes = cache.table_bytes[context_index];
+                    best_stream_size = candidate_stream_size;
+                    best_stream = std::move(*candidate_stream);
                     changed = true;
                 }
             }
 
-            tables[context_index] = best_table;
+            cache.table_bytes[context_index] = std::move(best_table_bytes);
+            cache.set_stream_size(context_index, best_stream_size);
+            if (best_candidate < tables.size()) {
+                tables[context_index] = tables[best_candidate];
+                candidate_cache.set_from(context_index, best_candidate);
+            }
             streams[context_index] = std::move(best_stream);
         }
 
@@ -1683,9 +1862,8 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
     // Extra candidate alongside cluster reuse: the pooled-band variant
     // wins exactly where cluster reuse cannot (positions whose supports
     // differ, so no single position's table supports another's counts).
-    size_t pooled_best_size = *best_payload_size;
     auto pooled = try_pooled_plane_band_tables(blocks, spans, tables, streams, coding, config,
-                                               pooled_best_size);
+                                               cache, best_payload_size);
     if (!pooled) {
         return std::unexpected(pooled.error());
     }
@@ -1706,17 +1884,21 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
         return {};
     }
 
-    auto best_payload_size =
-        serialized_chroma_bank_payload_size(tables, cb_streams, cr_streams, coding, config);
-    if (!best_payload_size) {
-        return std::unexpected(best_payload_size.error());
+    auto cache_result =
+        make_chroma_bank_cache(tables, cb_streams, cr_streams, coding, config);
+    if (!cache_result) {
+        return std::unexpected(cache_result.error());
     }
+    BankPayloadCache cache = std::move(*cache_result);
+    TableCandidateCache candidate_cache;
+    candidate_cache.init(tables, coding.num_symbols);
+    size_t best_payload_size = cache.total();
 
     for (size_t pass = 0; pass < kTableClusterMaxPasses; ++pass) {
         bool changed = false;
         for (size_t context_index = 0; context_index < tables.size(); ++context_index) {
             const std::vector<size_t> candidate_indices =
-                collect_table_cluster_candidates(tables, context_index, coding.num_symbols);
+                candidate_cache.candidates(tables, context_index);
             if (candidate_indices.empty()) {
                 continue;
             }
@@ -1735,12 +1917,11 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
                 cb_blocks, cr_blocks, spans, static_cast<int>(context_index), coding,
                 use_significance_map);
 
-            const LossyCoeffTable original_table = tables[context_index];
-            const EncodedCoeffContextStream original_cb_stream = cb_streams[context_index];
-            const EncodedCoeffContextStream original_cr_stream = cr_streams[context_index];
-            LossyCoeffTable best_table = original_table;
-            EncodedCoeffContextStream best_cb_stream = original_cb_stream;
-            EncodedCoeffContextStream best_cr_stream = original_cr_stream;
+            std::vector<uint8_t> best_table_bytes = cache.table_bytes[context_index];
+            size_t best_stream_size = cache.stream_sizes[context_index];
+            size_t best_candidate = tables.size();  // original table
+            EncodedCoeffContextStream best_cb_stream = std::move(cb_streams[context_index]);
+            EncodedCoeffContextStream best_cr_stream = std::move(cr_streams[context_index]);
 
             for (size_t candidate_index : candidate_indices) {
                 if (!table_supports_counts(tables[candidate_index], counts)) {
@@ -1752,32 +1933,37 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
                 if (!candidate_cb_stream) {
                     return std::unexpected(candidate_cb_stream.error());
                 }
-
                 auto candidate_cr_stream = encode_coeff_context_stream(
                     cr_blocks, spans, static_cast<int>(context_index), cr_analysis,
                     tables[candidate_index], coding, config, use_significance_map);
                 if (!candidate_cr_stream) {
                     return std::unexpected(candidate_cr_stream.error());
                 }
-
-                tables[context_index] = tables[candidate_index];
-                cb_streams[context_index] = std::move(*candidate_cb_stream);
-                cr_streams[context_index] = std::move(*candidate_cr_stream);
-                auto trial_payload_size = serialized_chroma_bank_payload_size(
-                    tables, cb_streams, cr_streams, coding, config);
-                if (!trial_payload_size) {
-                    return std::unexpected(trial_payload_size.error());
-                }
-                if (*trial_payload_size < *best_payload_size) {
-                    *best_payload_size = *trial_payload_size;
-                    best_table = tables[context_index];
-                    best_cb_stream = cb_streams[context_index];
-                    best_cr_stream = cr_streams[context_index];
+                const size_t candidate_stream_size =
+                    coeff_context_stream_size(*candidate_cb_stream, tables[candidate_index],
+                                              coding, config) +
+                    coeff_context_stream_size(*candidate_cr_stream, tables[candidate_index],
+                                              coding, config);
+                cache.table_bytes[context_index] = cache.table_bytes[candidate_index];
+                cache.set_stream_size(context_index, candidate_stream_size);
+                const size_t trial_payload_size = cache.total();
+                if (trial_payload_size < best_payload_size) {
+                    best_payload_size = trial_payload_size;
+                    best_candidate = candidate_index;
+                    best_table_bytes = cache.table_bytes[context_index];
+                    best_stream_size = candidate_stream_size;
+                    best_cb_stream = std::move(*candidate_cb_stream);
+                    best_cr_stream = std::move(*candidate_cr_stream);
                     changed = true;
                 }
             }
 
-            tables[context_index] = best_table;
+            cache.table_bytes[context_index] = std::move(best_table_bytes);
+            cache.set_stream_size(context_index, best_stream_size);
+            if (best_candidate < tables.size()) {
+                tables[context_index] = tables[best_candidate];
+                candidate_cache.set_from(context_index, best_candidate);
+            }
             cb_streams[context_index] = std::move(best_cb_stream);
             cr_streams[context_index] = std::move(best_cr_stream);
         }
@@ -1787,9 +1973,9 @@ void encode_merged_coeff_segment(RansEncoder<RANS_PRECISION_BITS>& encoder,
         }
     }
 
-    size_t pooled_best_size = *best_payload_size;
     auto pooled = try_pooled_chroma_band_tables(cb_blocks, cr_blocks, spans, tables, cb_streams,
-                                                cr_streams, coding, config, pooled_best_size);
+                                                cr_streams, coding, config, cache,
+                                                best_payload_size);
     if (!pooled) {
         return std::unexpected(pooled.error());
     }
@@ -1882,7 +2068,7 @@ Result<std::vector<uint8_t>> encode_lossy_plane_payload(
         }
 
         bool use_sparse_mode = false;
-        LossyCoeffTable selected_table = raw_table;
+        LossyCoeffTable selected_table;
         EncodedCoeffContextStream selected_stream = std::move(*raw_stream);
         const LossyCoeffTable* previous_table =
             (!config.use_table_bank && !tables.empty()) ? &tables.back() : nullptr;
@@ -1906,26 +2092,23 @@ Result<std::vector<uint8_t>> encode_lossy_plane_payload(
             if (!raw_table_size) {
                 return std::unexpected(raw_table_size.error());
             }
-            auto raw_stream_size = serialized_coeff_context_stream_size(*raw_stream, raw_table, coding, raw_config);
-            if (!raw_stream_size) {
-                return std::unexpected(raw_stream_size.error());
-            }
+            const size_t raw_stream_size = coeff_context_stream_size(*raw_stream, raw_table, coding, raw_config);
             auto sparse_table_size = serialized_lossy_coeff_table_size(sparse_table, coding.num_symbols, sparse_config,
                                                                        previous_table);
             if (!sparse_table_size) {
                 return std::unexpected(sparse_table_size.error());
             }
-            auto sparse_stream_size = serialized_coeff_context_stream_size(*sparse_stream, sparse_table, coding, sparse_config);
-            if (!sparse_stream_size) {
-                return std::unexpected(sparse_stream_size.error());
-            }
+            const size_t sparse_stream_size = coeff_context_stream_size(*sparse_stream, sparse_table, coding, sparse_config);
 
-            use_sparse_mode = *sparse_table_size + *sparse_stream_size < *raw_table_size + *raw_stream_size;
+            use_sparse_mode = *sparse_table_size + sparse_stream_size < *raw_table_size + raw_stream_size;
             if (use_sparse_mode) {
                 selected_table = std::move(sparse_table);
                 selected_stream = std::move(*sparse_stream);
             }
             significance_flags.push_back(static_cast<uint8_t>(use_sparse_mode));
+        }
+        if (!use_sparse_mode) {
+            selected_table = std::move(raw_table);
         }
 
         tables.push_back(std::move(selected_table));
@@ -1943,14 +2126,15 @@ Result<std::vector<uint8_t>> encode_lossy_plane_payload(
     // #m3: parametric entries, winning-only per bank entry, after clustering.
     std::vector<std::optional<ParametricM3>> table_params(tables.size());
     if (config.use_table_bank && config.use_parametric_m3_tables) {
-        auto best_payload_size =
-            serialized_plane_bank_payload_size(tables, streams, coding, config);
-        if (!best_payload_size) {
-            return std::unexpected(best_payload_size.error());
+        auto cache_result = make_plane_bank_cache(tables, streams, coding, config);
+        if (!cache_result) {
+            return std::unexpected(cache_result.error());
         }
+        BankPayloadCache cache = std::move(*cache_result);
+        size_t best_payload_size = cache.total();
         auto m3_result = try_parametric_m3_plane_tables(blocks, spans, tables, streams,
                                                         table_params, coding, config,
-                                                        *best_payload_size);
+                                                        cache, best_payload_size);
         if (!m3_result) {
             return std::unexpected(m3_result.error());
         }
@@ -2138,7 +2322,7 @@ Result<std::vector<uint8_t>> encode_lossy_chroma_payload(
         }
 
         bool use_sparse_mode = false;
-        LossyCoeffTable selected_table = raw_table;
+        LossyCoeffTable selected_table;
         EncodedCoeffContextStream selected_cb_stream = std::move(*raw_cb_stream);
         EncodedCoeffContextStream selected_cr_stream = std::move(*raw_cr_stream);
 
@@ -2169,37 +2353,28 @@ Result<std::vector<uint8_t>> encode_lossy_chroma_payload(
             if (!raw_table_size) {
                 return std::unexpected(raw_table_size.error());
             }
-            auto raw_cb_stream_size = serialized_coeff_context_stream_size(*raw_cb_stream, raw_table, coding, raw_config);
-            if (!raw_cb_stream_size) {
-                return std::unexpected(raw_cb_stream_size.error());
-            }
-            auto raw_cr_stream_size = serialized_coeff_context_stream_size(*raw_cr_stream, raw_table, coding, raw_config);
-            if (!raw_cr_stream_size) {
-                return std::unexpected(raw_cr_stream_size.error());
-            }
+            const size_t raw_cb_stream_size = coeff_context_stream_size(*raw_cb_stream, raw_table, coding, raw_config);
+            const size_t raw_cr_stream_size = coeff_context_stream_size(*raw_cr_stream, raw_table, coding, raw_config);
             auto sparse_table_size = serialized_lossy_coeff_table_size(sparse_table, coding.num_symbols, sparse_config,
                                                                        previous_table);
             if (!sparse_table_size) {
                 return std::unexpected(sparse_table_size.error());
             }
-            auto sparse_cb_stream_size = serialized_coeff_context_stream_size(*sparse_cb_stream, sparse_table, coding, sparse_config);
-            if (!sparse_cb_stream_size) {
-                return std::unexpected(sparse_cb_stream_size.error());
-            }
-            auto sparse_cr_stream_size = serialized_coeff_context_stream_size(*sparse_cr_stream, sparse_table, coding, sparse_config);
-            if (!sparse_cr_stream_size) {
-                return std::unexpected(sparse_cr_stream_size.error());
-            }
+            const size_t sparse_cb_stream_size = coeff_context_stream_size(*sparse_cb_stream, sparse_table, coding, sparse_config);
+            const size_t sparse_cr_stream_size = coeff_context_stream_size(*sparse_cr_stream, sparse_table, coding, sparse_config);
 
             use_sparse_mode =
-                *sparse_table_size + *sparse_cb_stream_size + *sparse_cr_stream_size <
-                *raw_table_size + *raw_cb_stream_size + *raw_cr_stream_size;
+                *sparse_table_size + sparse_cb_stream_size + sparse_cr_stream_size <
+                *raw_table_size + raw_cb_stream_size + raw_cr_stream_size;
             if (use_sparse_mode) {
                 selected_table = std::move(sparse_table);
                 selected_cb_stream = std::move(*sparse_cb_stream);
                 selected_cr_stream = std::move(*sparse_cr_stream);
             }
             significance_flags.push_back(static_cast<uint8_t>(use_sparse_mode));
+        }
+        if (!use_sparse_mode) {
+            selected_table = std::move(raw_table);
         }
 
         tables.push_back(std::move(selected_table));
@@ -2220,14 +2395,16 @@ Result<std::vector<uint8_t>> encode_lossy_chroma_payload(
     // #m3: parametric entries, winning-only per bank entry, after clustering.
     std::vector<std::optional<ParametricM3>> table_params(tables.size());
     if (config.use_table_bank && config.use_parametric_m3_tables) {
-        auto best_payload_size = serialized_chroma_bank_payload_size(tables, cb_streams,
-                                                                     cr_streams, coding, config);
-        if (!best_payload_size) {
-            return std::unexpected(best_payload_size.error());
+        auto cache_result =
+            make_chroma_bank_cache(tables, cb_streams, cr_streams, coding, config);
+        if (!cache_result) {
+            return std::unexpected(cache_result.error());
         }
+        BankPayloadCache cache = std::move(*cache_result);
+        size_t best_payload_size = cache.total();
         auto m3_result = try_parametric_m3_chroma_tables(
             cb_blocks, cr_blocks, spans, tables, cb_streams, cr_streams, table_params, coding,
-            config, *best_payload_size);
+            config, cache, best_payload_size);
         if (!m3_result) {
             return std::unexpected(m3_result.error());
         }

@@ -25,16 +25,6 @@ namespace {
                  std::string(label) + " coefficient table " + std::move(message)};
 }
 
-[[nodiscard]] std::vector<int> collect_nonzero_symbols(const LossyCoeffTable& table, int num_symbols) {
-    std::vector<int> symbols;
-    for (int i = 0; i < num_symbols; ++i) {
-        if (table.symbol(i).freq > 0) {
-            symbols.push_back(i);
-        }
-    }
-    return symbols;
-}
-
 [[nodiscard]] std::vector<uint32_t> collect_exact_counts(const LossyCoeffTable& table,
                                                          int num_symbols) {
     std::vector<uint32_t> counts(static_cast<size_t>(num_symbols), 0);
@@ -57,48 +47,139 @@ namespace {
     return {};
 }
 
-[[nodiscard]] bool frequencies_fit_in_u8(const LossyCoeffTable& table,
-                                         std::span<const int> symbols) {
-    for (int symbol : symbols) {
-        if (table.symbol(symbol).freq > std::numeric_limits<uint8_t>::max()) {
-            return false;
-        }
-    }
-    return true;
-}
+// #sa: one pass over the frequencies collects everything the
+// encoding choice needs; no per-call vector allocations.
+struct TableStats {
+    int first_nonzero = -1;
+    int last_nonzero = -1;
+    size_t nonzero_count = 0;
+    bool fits_u8 = true;
+    size_t delta_count = 0;
+    bool delta_fits_i8 = true;
+};
 
-[[nodiscard]] bool tables_match_exactly(const LossyCoeffTable& lhs,
-                                        const LossyCoeffTable& rhs,
-                                        int num_symbols) {
+[[nodiscard]] TableStats collect_table_stats(const LossyCoeffTable& table,
+                                             const LossyCoeffTable* previous_table,
+                                             int num_symbols) {
+    TableStats stats;
     for (int symbol = 0; symbol < num_symbols; ++symbol) {
-        if (lhs.symbol(symbol).freq != rhs.symbol(symbol).freq) {
-            return false;
+        const uint16_t freq = table.symbol(symbol).freq;
+        if (freq != 0) {
+            if (stats.first_nonzero < 0) {
+                stats.first_nonzero = symbol;
+            }
+            stats.last_nonzero = symbol;
+            ++stats.nonzero_count;
+            if (freq > std::numeric_limits<uint8_t>::max()) {
+                stats.fits_u8 = false;
+            }
+        }
+        if (previous_table != nullptr) {
+            const int delta = static_cast<int>(freq) -
+                              static_cast<int>(previous_table->symbol(symbol).freq);
+            if (delta != 0) {
+                ++stats.delta_count;
+                if (delta < std::numeric_limits<int8_t>::min() ||
+                    delta > std::numeric_limits<int8_t>::max()) {
+                    stats.delta_fits_i8 = false;
+                }
+            }
         }
     }
-    return true;
+    return stats;
 }
 
-[[nodiscard]] bool collect_delta_symbols_i8(
+struct TableEncodingChoice {
+    CoeffTableEncoding encoding;
+    size_t payload_bytes;  // after the encoding byte
+    TableStats stats;
+};
+
+// Encoding choice shared by the writer and the size computation so
+// the two cannot drift. Candidate order and strict-less tie-breaking
+// match the original writer exactly.
+[[nodiscard]] Result<TableEncodingChoice> choose_table_encoding(
     const LossyCoeffTable& table,
-    const LossyCoeffTable& previous_table,
     int num_symbols,
-    std::vector<std::pair<int, int>>& deltas) {
-    deltas.clear();
-    for (int symbol = 0; symbol < num_symbols; ++symbol) {
-        const int delta = static_cast<int>(table.symbol(symbol).freq) -
-                          static_cast<int>(previous_table.symbol(symbol).freq);
-        if (delta == 0) {
-            continue;
-        }
-        if (delta < std::numeric_limits<int8_t>::min() ||
-            delta > std::numeric_limits<int8_t>::max()) {
-            return false;
-        }
-        deltas.emplace_back(symbol, delta);
+    const LossyCoeffTable* previous_table,
+    const std::optional<ParametricM3> params) {
+    if (num_symbols <= 0) {
+        return std::unexpected(Error{ErrorCode::InvalidParameter,
+                                     "coefficient table symbol count must be positive"});
     }
-    return !deltas.empty();
+    // #m3: a parametric entry replaces the table entirely with its 8
+    // fitted bytes; the reader rebuilds the same table from them.
+    if (params.has_value()) {
+        return TableEncodingChoice{CoeffTableEncoding::ParametricM3, 7u, {}};
+    }
+    if (table.num_symbols() < num_symbols ||
+        (previous_table != nullptr && previous_table->num_symbols() < num_symbols)) {
+        return std::unexpected(Error{ErrorCode::InvalidParameter,
+                                     "coefficient table symbol count exceeds table"});
+    }
+
+    TableStats stats = collect_table_stats(table, previous_table, num_symbols);
+    if (previous_table != nullptr && stats.delta_count == 0) {
+        return TableEncodingChoice{CoeffTableEncoding::ReusePrevious, 0u, stats};
+    }
+    if (stats.nonzero_count == 0) {
+        return std::unexpected(Error{ErrorCode::InvalidParameter,
+                                     "coefficient table must contain at least one symbol"});
+    }
+    if (stats.nonzero_count == 1 &&
+        table.symbol(stats.first_nonzero).freq == LossyCoeffTable::TABLE_SIZE) {
+        return TableEncodingChoice{CoeffTableEncoding::SingleSymbol, 2u, stats};
+    }
+    if (stats.nonzero_count > std::numeric_limits<uint16_t>::max()) {
+        return std::unexpected(Error{ErrorCode::InvalidParameter,
+                                     "coefficient table has too many sparse symbols"});
+    }
+
+    const size_t dense_symbol_count =
+        static_cast<size_t>(stats.last_nonzero - stats.first_nonzero + 1);
+    TableEncodingChoice best{CoeffTableEncoding::DenseRange,
+                             4u + dense_symbol_count * sizeof(uint16_t), stats};
+    const auto consider = [&best](CoeffTableEncoding encoding, size_t payload_bytes) {
+        if (payload_bytes < best.payload_bytes) {
+            best.encoding = encoding;
+            best.payload_bytes = payload_bytes;
+        }
+    };
+    consider(CoeffTableEncoding::SparsePairs,
+             2u + stats.nonzero_count * sizeof(uint16_t) * 2u);
+    if (stats.fits_u8) {
+        consider(CoeffTableEncoding::DenseRangeU8, 4u + dense_symbol_count);
+        consider(CoeffTableEncoding::SparsePairsU8, 2u + stats.nonzero_count * 3u);
+    }
+    if (previous_table != nullptr && stats.delta_fits_i8 && stats.delta_count > 0) {
+        consider(CoeffTableEncoding::DeltaSparseI8, 2u + stats.delta_count * 3u);
+    }
+    return best;
 }
 
+}  // namespace
+
+Result<size_t> serialized_coefficient_table_size(const LossyCoeffTable& table,
+                                                 int num_symbols,
+                                                 const LossyCoeffTable* previous_table,
+                                                 const std::optional<ParametricM3> params) {
+    auto choice = choose_table_encoding(table, num_symbols, previous_table, params);
+    if (!choice) {
+        return std::unexpected(choice.error());
+    }
+    return 1u + choice->payload_bytes;
+}
+
+Result<std::vector<uint8_t>> serialize_coefficient_table(
+    const LossyCoeffTable& table,
+    int num_symbols,
+    const std::optional<ParametricM3> params) {
+    ByteWriter writer;
+    auto written = write_coefficient_table(writer, table, num_symbols, nullptr, params);
+    if (!written) {
+        return std::unexpected(written.error());
+    }
+    return writer.finish();
 }
 
 Result<void> write_coefficient_table(ByteWriter& writer,
@@ -106,107 +187,30 @@ Result<void> write_coefficient_table(ByteWriter& writer,
                                      int num_symbols,
                                      const LossyCoeffTable* previous_table,
                                      const std::optional<ParametricM3> params) {
-    if (num_symbols <= 0) {
-        return std::unexpected(Error{ErrorCode::InvalidParameter,
-                                     "coefficient table symbol count must be positive"});
+    auto choice = choose_table_encoding(table, num_symbols, previous_table, params);
+    if (!choice) {
+        return std::unexpected(choice.error());
     }
+    const TableStats& stats = choice->stats;
 
-    // #m3: a parametric entry replaces the table entirely with its 8
-    // fitted bytes; the reader rebuilds the same table from them.
-    if (params.has_value()) {
+    if (choice->encoding == CoeffTableEncoding::ParametricM3) {
         write_parametric_m3_entry(writer, *params);
         return {};
     }
-
-    if (previous_table != nullptr && tables_match_exactly(table, *previous_table, num_symbols)) {
-        writer.write_u8(static_cast<uint8_t>(CoeffTableEncoding::ReusePrevious));
+    writer.write_u8(static_cast<uint8_t>(choice->encoding));
+    switch (choice->encoding) {
+    case CoeffTableEncoding::ReusePrevious:
         return {};
-    }
-
-    const std::vector<int> nonzero_symbols = collect_nonzero_symbols(table, num_symbols);
-    if (nonzero_symbols.empty()) {
-        return std::unexpected(Error{ErrorCode::InvalidParameter,
-                                     "coefficient table must contain at least one symbol"});
-    }
-
-    if (nonzero_symbols.size() == 1 &&
-        table.symbol(nonzero_symbols.front()).freq == LossyCoeffTable::TABLE_SIZE) {
-        writer.write_u8(static_cast<uint8_t>(CoeffTableEncoding::SingleSymbol));
-        writer.write_u16(static_cast<uint16_t>(nonzero_symbols.front()));
+    case CoeffTableEncoding::SingleSymbol:
+        writer.write_u16(static_cast<uint16_t>(stats.first_nonzero));
         return {};
-    }
-
-    const int first_nonzero = nonzero_symbols.front();
-    const int last_nonzero = nonzero_symbols.back();
-    const size_t dense_symbol_count = static_cast<size_t>(last_nonzero - first_nonzero + 1);
-    const bool dense_fits_u8 = [&]() {
-        for (int symbol_index = first_nonzero; symbol_index <= last_nonzero; ++symbol_index) {
-            if (table.symbol(symbol_index).freq > std::numeric_limits<uint8_t>::max()) {
-                return false;
-            }
-        }
-        return true;
-    }();
-    const bool sparse_fits_u8 = frequencies_fit_in_u8(table, nonzero_symbols);
-    std::vector<std::pair<int, int>> delta_symbols;
-    const bool delta_fits_i8 =
-        previous_table != nullptr &&
-        collect_delta_symbols_i8(table, *previous_table, num_symbols, delta_symbols);
-
-    if (nonzero_symbols.size() > std::numeric_limits<uint16_t>::max()) {
-        return std::unexpected(Error{ErrorCode::InvalidParameter,
-                                     "coefficient table has too many sparse symbols"});
-    }
-
-    struct Candidate {
-        CoeffTableEncoding encoding;
-        size_t payload_bytes;
-    };
-
-    std::vector<Candidate> candidates;
-    candidates.push_back(Candidate{
-        .encoding = CoeffTableEncoding::DenseRange,
-        .payload_bytes = 4u + dense_symbol_count * sizeof(uint16_t),
-    });
-    candidates.push_back(Candidate{
-        .encoding = CoeffTableEncoding::SparsePairs,
-        .payload_bytes = 2u + nonzero_symbols.size() * sizeof(uint16_t) * 2u,
-    });
-    if (dense_fits_u8) {
-        candidates.push_back(Candidate{
-            .encoding = CoeffTableEncoding::DenseRangeU8,
-            .payload_bytes = 4u + dense_symbol_count,
-        });
-    }
-    if (sparse_fits_u8) {
-        candidates.push_back(Candidate{
-            .encoding = CoeffTableEncoding::SparsePairsU8,
-            .payload_bytes = 2u + nonzero_symbols.size() * 3u,
-        });
-    }
-    if (delta_fits_i8) {
-        candidates.push_back(Candidate{
-            .encoding = CoeffTableEncoding::DeltaSparseI8,
-            .payload_bytes = 2u + delta_symbols.size() * 3u,
-        });
-    }
-
-    Candidate best = candidates.front();
-    for (size_t index = 1; index < candidates.size(); ++index) {
-        if (candidates[index].payload_bytes < best.payload_bytes) {
-            best = candidates[index];
-        }
-    }
-
-    writer.write_u8(static_cast<uint8_t>(best.encoding));
-    switch (best.encoding) {
     case CoeffTableEncoding::DenseRange:
     case CoeffTableEncoding::DenseRangeU8:
-        writer.write_u16(static_cast<uint16_t>(first_nonzero));
-        writer.write_u16(static_cast<uint16_t>(last_nonzero));
-        for (int symbol_index = first_nonzero; symbol_index <= last_nonzero; ++symbol_index) {
-            const uint16_t freq = table.symbol(symbol_index).freq;
-            if (best.encoding == CoeffTableEncoding::DenseRangeU8) {
+        writer.write_u16(static_cast<uint16_t>(stats.first_nonzero));
+        writer.write_u16(static_cast<uint16_t>(stats.last_nonzero));
+        for (int symbol = stats.first_nonzero; symbol <= stats.last_nonzero; ++symbol) {
+            const uint16_t freq = table.symbol(symbol).freq;
+            if (choice->encoding == CoeffTableEncoding::DenseRangeU8) {
                 writer.write_u8(static_cast<uint8_t>(freq));
             } else {
                 writer.write_u16(freq);
@@ -215,11 +219,14 @@ Result<void> write_coefficient_table(ByteWriter& writer,
         return {};
     case CoeffTableEncoding::SparsePairs:
     case CoeffTableEncoding::SparsePairsU8:
-        writer.write_u16(static_cast<uint16_t>(nonzero_symbols.size()));
-        for (int symbol_index : nonzero_symbols) {
-            const uint16_t freq = table.symbol(symbol_index).freq;
-            writer.write_u16(static_cast<uint16_t>(symbol_index));
-            if (best.encoding == CoeffTableEncoding::SparsePairsU8) {
+        writer.write_u16(static_cast<uint16_t>(stats.nonzero_count));
+        for (int symbol = stats.first_nonzero; symbol <= stats.last_nonzero; ++symbol) {
+            const uint16_t freq = table.symbol(symbol).freq;
+            if (freq == 0) {
+                continue;
+            }
+            writer.write_u16(static_cast<uint16_t>(symbol));
+            if (choice->encoding == CoeffTableEncoding::SparsePairsU8) {
                 writer.write_u8(static_cast<uint8_t>(freq));
             } else {
                 writer.write_u16(freq);
@@ -227,16 +234,20 @@ Result<void> write_coefficient_table(ByteWriter& writer,
         }
         return {};
     case CoeffTableEncoding::DeltaSparseI8:
-        writer.write_u16(static_cast<uint16_t>(delta_symbols.size()));
-        for (const auto& [symbol_index, delta] : delta_symbols) {
-            writer.write_u16(static_cast<uint16_t>(symbol_index));
+        writer.write_u16(static_cast<uint16_t>(stats.delta_count));
+        for (int symbol = 0; symbol < num_symbols; ++symbol) {
+            const int delta = static_cast<int>(table.symbol(symbol).freq) -
+                              static_cast<int>(previous_table->symbol(symbol).freq);
+            if (delta == 0) {
+                continue;
+            }
+            writer.write_u16(static_cast<uint16_t>(symbol));
             writer.write_u8(static_cast<uint8_t>(delta & 0xFF));
         }
         return {};
     default:
         break;
     }
-
     return std::unexpected(Error{ErrorCode::InvalidParameter,
                                  "coefficient table encoder selected an unsupported mode"});
 }
