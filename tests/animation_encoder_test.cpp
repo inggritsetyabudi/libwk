@@ -30,6 +30,7 @@
 
 #include "../src/core/common.h"
 #include "../src/core/container.h"
+#include "golden_sha256.h"
 
 using namespace wk;
 
@@ -176,6 +177,18 @@ TEST(AnimationEncoderTest, LossyFramesMatchStillEncodes) {
     expect_images_equal(*frame1, *decoded1);
 }
 
+// Golden encode hash (D14): locks exact encode bytes of the hard
+// fixtures below against the afbf8ab4 reference, so a low-bit float
+// change (e.g. lround ties-away vs nearest-even in a future SIMD
+// quantize kernel) fails here even if frame and still move together.
+// Intentional codec changes must update these values with a reason.
+void expect_golden(const std::vector<uint8_t>& bytes, size_t want_size,
+                   const char* want_sha256, const char* what) {
+    EXPECT_EQ(bytes.size(), want_size) << what << " actual sha256=" << wk_test::sha256_hex(bytes);
+    EXPECT_EQ(wk_test::sha256_hex(bytes), want_sha256)
+        << what << " actual size=" << bytes.size();
+}
+
 // #bitdepth Slice 4: lossy 10-bit animation. Same pattern as
 // LossyFramesMatchStillEncodes, at 10-bit: frame 1 shares three of
 // four quadrants with frame 0 (exercises inter-frame REFR + the
@@ -198,20 +211,18 @@ Image make_gradient_10bit(uint32_t w, uint32_t h, uint16_t b_shift) {
             uint16_t g = static_cast<uint16_t>((static_cast<uint32_t>(y) * 1023) / (h - 1));
             uint16_t b = static_cast<uint16_t>(512 + b_shift);
             if (x >= w / 2) {
-                // Checkerboard periode 8 px (satu blok DCT) + noise
-                // ringan: cukup tepi/tekstur untuk melatih REFR + jalur
-                // tile 10-bit, tapi BUKAN checkerboard 2 px amplitudo
-                // penuh + noise +-128: itu membuat encode 10-bit di bawah
-                // ASan >39 menit (hotspot Slice 0, tail_magnitude
-                // O(limit^2) pada blok max-|q|; Slice 6, bukan tugas tes
-                // ini — alasan yang sama dengan fixture group_roi_test).
-                // Kontrak tes (frame == still, piksel-persis) tidak
-                // bergantung pada amplitudo konten.
-                const uint16_t chk = ((x / 8 + y / 8) % 2 == 0) ? 1023 : 0;
-                const int noise = static_cast<int>(rnd() % 16) - 8;
-                r = static_cast<uint16_t>(std::clamp(static_cast<int>(chk) + noise * 4, 0, 1023));
-                g = static_cast<uint16_t>(std::clamp(static_cast<int>(b) + noise * 4, 0, 1023));
-                b = static_cast<uint16_t>(std::clamp(static_cast<int>(g) + (noise / 2) * 4, 0, 1023));
+                // Checkerboard 2 px amplitudo penuh + noise +-128
+                // (fixture keras D14, dipulihkan pasca-Slice 6;
+                // sebelumnya dilunakkan ke periode 8 px + noise +-32
+                // karena hotspot Slice 0 tail_magnitude O(limit^2)
+                // membuat encode ASan >39 menit). Regression net
+                // bit-rendah float untuk S2/S3; golden hash di tes
+                // mengunci byte encode persis.
+                const uint16_t chk = ((x / 2 + y / 2) % 2 == 0) ? 1023 : 0;
+                const int noise = static_cast<int>(rnd() % 256) - 128;
+                r = static_cast<uint16_t>(std::clamp(static_cast<int>(chk) + noise, 0, 1023));
+                g = static_cast<uint16_t>(std::clamp(static_cast<int>(b) + noise, 0, 1023));
+                b = static_cast<uint16_t>(std::clamp(static_cast<int>(g) + noise / 2, 0, 1023));
             }
             px[i + 0] = r;
             px[i + 1] = g;
@@ -240,6 +251,8 @@ TEST(AnimationEncoderTest, Lossy10BitFramesMatchStillEncodes) {
     config.quality = 75.0f;
     auto encoded = encode_animation(config);
     ASSERT_TRUE(encoded.has_value()) << encoded.error().message;
+    expect_golden(*encoded, 15618,
+                  "e6c600ef8f13cbe799a07a90e762daf92b43ac7dc58471cda59eda9e478c170b", "anim10");
 
     EncoderConfig still_config;
     still_config.tile_size_log2 = 6;
@@ -247,6 +260,8 @@ TEST(AnimationEncoderTest, Lossy10BitFramesMatchStillEncodes) {
     still_config.quality = 75.0f;
     auto still0 = encode(frame0_img, still_config);
     ASSERT_TRUE(still0.has_value());
+    expect_golden(*still0, 10720,
+                  "f5c631958757f8208de99f28d945fa4327ecc74b8483db3ec2d21baa07e9386e", "still10_0");
     auto decoded0 = decode(*still0);
     ASSERT_TRUE(decoded0.has_value());
     auto got0 = decode_frame(*encoded, 0);
@@ -256,6 +271,8 @@ TEST(AnimationEncoderTest, Lossy10BitFramesMatchStillEncodes) {
 
     auto still1 = encode(frame1_img, still_config);
     ASSERT_TRUE(still1.has_value());
+    expect_golden(*still1, 10714,
+                  "a2dd23b58aa35c208df1877d3bad8576e7078d6636e6729ef14f56b5c23b132a", "still10_1");
     auto decoded1 = decode(*still1);
     ASSERT_TRUE(decoded1.has_value());
     auto got1 = decode_frame(*encoded, 1);
@@ -264,10 +281,9 @@ TEST(AnimationEncoderTest, Lossy10BitFramesMatchStillEncodes) {
     expect_images_equal(*got1, *decoded1);
 }
 
-// 12-bit mirror of make_gradient_10bit: same softened fixture
-// (checkerboard periode 8 px + noise ringan), values scaled to
-// maxv 4095. Separate open item from Slice 4, NOT part of MATANG
-// #1 (which is lossless-only) — reported separately.
+// 12-bit mirror of make_gradient_10bit: same hard D14 fixture
+// (checkerboard 2 px full amplitude + noise +-512), values scaled
+// to maxv 4095.
 Image make_gradient_12bit(uint32_t w, uint32_t h, uint16_t b_shift) {
     Image img(w, h, BitDepth::Bits12, false);
     auto* px = reinterpret_cast<uint16_t*>(img.pixels().data());
@@ -283,11 +299,11 @@ Image make_gradient_12bit(uint32_t w, uint32_t h, uint16_t b_shift) {
             uint16_t g = static_cast<uint16_t>((static_cast<uint32_t>(y) * 4095) / (h - 1));
             uint16_t b = static_cast<uint16_t>(2048 + b_shift);
             if (x >= w / 2) {
-                const uint16_t chk = ((x / 8 + y / 8) % 2 == 0) ? 4095 : 0;
-                const int noise = static_cast<int>(rnd() % 16) - 8;
-                r = static_cast<uint16_t>(std::clamp(static_cast<int>(chk) + noise * 4, 0, 4095));
-                g = static_cast<uint16_t>(std::clamp(static_cast<int>(b) + noise * 4, 0, 4095));
-                b = static_cast<uint16_t>(std::clamp(static_cast<int>(g) + (noise / 2) * 4, 0, 4095));
+                const uint16_t chk = ((x / 2 + y / 2) % 2 == 0) ? 4095 : 0;
+                const int noise = static_cast<int>(rnd() % 1024) - 512;
+                r = static_cast<uint16_t>(std::clamp(static_cast<int>(chk) + noise, 0, 4095));
+                g = static_cast<uint16_t>(std::clamp(static_cast<int>(b) + noise, 0, 4095));
+                b = static_cast<uint16_t>(std::clamp(static_cast<int>(g) + noise / 2, 0, 4095));
             }
             px[i + 0] = r;
             px[i + 1] = g;
@@ -316,6 +332,8 @@ TEST(AnimationEncoderTest, Lossy12BitFramesMatchStillEncodes) {
     config.quality = 75.0f;
     auto encoded = encode_animation(config);
     ASSERT_TRUE(encoded.has_value()) << encoded.error().message;
+    expect_golden(*encoded, 15648,
+                  "7b156a276af280ed98d5b75901003ed700cf4a2329d70c8a4ea813e8961751c8", "anim12");
 
     EncoderConfig still_config;
     still_config.tile_size_log2 = 6;
@@ -323,6 +341,8 @@ TEST(AnimationEncoderTest, Lossy12BitFramesMatchStillEncodes) {
     still_config.quality = 75.0f;
     auto still0 = encode(frame0_img, still_config);
     ASSERT_TRUE(still0.has_value());
+    expect_golden(*still0, 10558,
+                  "520a422d74a70eede1e4edfc40761e597288826d3a70c056e70f87874294d787", "still12_0");
     auto decoded0 = decode(*still0);
     ASSERT_TRUE(decoded0.has_value());
     auto got0 = decode_frame(*encoded, 0);
@@ -332,6 +352,8 @@ TEST(AnimationEncoderTest, Lossy12BitFramesMatchStillEncodes) {
 
     auto still1 = encode(frame1_img, still_config);
     ASSERT_TRUE(still1.has_value());
+    expect_golden(*still1, 11038,
+                  "b737ee60e430f53b5f54ec62b2dfacbe054b3af99181b9f39c5c93dea4061b82", "still12_1");
     auto decoded1 = decode(*still1);
     ASSERT_TRUE(decoded1.has_value());
     auto got1 = decode_frame(*encoded, 1);
