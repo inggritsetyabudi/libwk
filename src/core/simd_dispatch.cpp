@@ -19,6 +19,7 @@
 #include <optional>
 
 #include "colorspace.h"
+#include "dct.h"
 #if defined(WK_ARCH_X86_64)
 #include "../arch/x86_64/kernels_avx2.h"
 #endif
@@ -30,9 +31,19 @@ namespace {
 // Tables are immutable function-local statics, so a reference handed
 // out before an override stays valid after it.
 const Table& resolve(const arch::CpuFeatures& features) {
-    static const Table scalar_table{&subsample_420_scalar, "scalar"};
+    static const Table scalar_table{
+        &subsample_420_scalar, "scalar",
+        &dct_2d_forward_scalar, "scalar",
+        &dct_2d_inverse_scalar, "scalar",
+        &haar_2d_forward_scalar, "scalar",
+        &haar_2d_inverse_scalar, "scalar"};
 #if defined(WK_ARCH_X86_64)
-    static const Table avx2_table{&arch::subsample_420_avx2, "avx2"};
+    static const Table avx2_table{
+        &arch::subsample_420_avx2, "avx2",
+        &arch::dct_2d_forward_avx2, "avx2",
+        &arch::dct_2d_inverse_avx2, "avx2",
+        &arch::haar_2d_forward_avx2, "avx2",
+        &arch::haar_2d_inverse_avx2, "avx2"};
     if (features.avx2) {
         return avx2_table;
     }
