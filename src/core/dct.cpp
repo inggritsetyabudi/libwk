@@ -15,6 +15,7 @@
 
 
 #include "dct.h"
+#include "simd_dispatch.h"
 #include <algorithm>
 #include <cmath>
 
@@ -83,7 +84,7 @@ void haar_1d_inverse(float* data) {
     }
 }
 
-void haar_2d_forward(DctBlock& block) {
+void haar_2d_forward_scalar(DctBlock& block) {
     for (int row = 0; row < 8; ++row) {
         haar_1d_forward(&block[row * 8]);
     }
@@ -100,7 +101,7 @@ void haar_2d_forward(DctBlock& block) {
     }
 }
 
-void haar_2d_inverse(DctBlock& block) {
+void haar_2d_inverse_scalar(DctBlock& block) {
     float column[8];
     for (int col = 0; col < 8; ++col) {
         for (int row = 0; row < 8; ++row) {
@@ -163,7 +164,7 @@ void dct_1d_inverse(float* data) {
     }
 }
 
-void dct_2d_forward(DctBlock& block) {
+void dct_2d_forward_scalar(DctBlock& block) {
     for (int row = 0; row < 8; ++row) {
         dct_1d_forward(&block[row * 8]);
     }
@@ -180,7 +181,7 @@ void dct_2d_forward(DctBlock& block) {
     }
 }
 
-void dct_2d_inverse(DctBlock& block) {
+void dct_2d_inverse_scalar(DctBlock& block) {
     float column[8];
     for (int col = 0; col < 8; ++col) {
         for (int row = 0; row < 8; ++row) {
@@ -218,6 +219,31 @@ void dct_inverse_to_pixels(const DctBlock& block, int16_t* pixels,
                 std::clamp(value, static_cast<int16_t>(0), max_val);
         }
     }
+}
+
+
+const std::array<std::array<float, 8>, 8>& cosine_table() {
+    return kCosineTable;
+}
+
+const std::array<std::array<float, 8>, 8>& haar_table() {
+    return kHaarTable;
+}
+
+void dct_2d_forward(DctBlock& block) {
+    dispatch::table().dct_2d_forward(block);
+}
+
+void dct_2d_inverse(DctBlock& block) {
+    dispatch::table().dct_2d_inverse(block);
+}
+
+void haar_2d_forward(DctBlock& block) {
+    dispatch::table().haar_2d_forward(block);
+}
+
+void haar_2d_inverse(DctBlock& block) {
+    dispatch::table().haar_2d_inverse(block);
 }
 
 }

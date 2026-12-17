@@ -72,6 +72,18 @@ void haar_2d_inverse(DctBlock& block);
 void transform_2d_forward(DctBlock& block, bool use_haar);
 void transform_2d_inverse(DctBlock& block, bool use_haar);
 
+// Scalar 2D transforms (dispatch fallback; Fase 12 S2). The public
+// dct_2d_*/haar_2d_* above route through wk::dispatch::table().
+void dct_2d_forward_scalar(DctBlock& block);
+void dct_2d_inverse_scalar(DctBlock& block);
+void haar_2d_forward_scalar(DctBlock& block);
+void haar_2d_inverse_scalar(DctBlock& block);
+
+// Transform basis tables, single source of truth: SIMD kernels must
+// use these exact float bits, never recompute them.
+const std::array<std::array<float, 8>, 8>& cosine_table();
+const std::array<std::array<float, 8>, 8>& haar_table();
+
 
 void dct_inverse_to_pixels(const DctBlock& block, int16_t* pixels,
                             int stride, int16_t max_val);

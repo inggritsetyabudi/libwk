@@ -14,6 +14,8 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <cmath>
+#include <cstring>
 #include <cstdint>
 #include <random>
 #include <utility>
@@ -21,6 +23,7 @@
 #include "../src/arch/arch.h"
 #include "../src/arch/cpu_features.h"
 #include "../src/core/colorspace.h"
+#include "../src/core/dct.h"
 #include "../src/core/simd_dispatch.h"
 #if defined(WK_ARCH_X86_64)
 #include "../src/arch/x86_64/kernels_avx2.h"
@@ -173,9 +176,18 @@ TEST(DispatchTest, SelectsAvx2WhenAvailable) {
     if (features.avx2) {
         EXPECT_STREQ(table.subsample_420_impl, "avx2");
         EXPECT_NE(table.subsample_420, &subsample_420_scalar);
+        EXPECT_STREQ(table.dct_2d_forward_impl, "avx2");
+        EXPECT_STREQ(table.dct_2d_inverse_impl, "avx2");
+        EXPECT_STREQ(table.haar_2d_forward_impl, "avx2");
+        EXPECT_STREQ(table.haar_2d_inverse_impl, "avx2");
+        EXPECT_NE(table.dct_2d_forward, &dct_2d_forward_scalar);
+        EXPECT_NE(table.haar_2d_inverse, &haar_2d_inverse_scalar);
     } else {
         EXPECT_STREQ(table.subsample_420_impl, "scalar");
         EXPECT_EQ(table.subsample_420, &subsample_420_scalar);
+        EXPECT_STREQ(table.dct_2d_forward_impl, "scalar");
+        EXPECT_EQ(table.dct_2d_forward, &dct_2d_forward_scalar);
+        EXPECT_EQ(table.haar_2d_inverse, &haar_2d_inverse_scalar);
     }
 }
 
@@ -191,6 +203,11 @@ TEST(DispatchTest, ScalarFallbackWhenAvx2Disabled) {
     const dispatch::Table& table = dispatch::table();
     EXPECT_STREQ(table.subsample_420_impl, "scalar");
     EXPECT_EQ(table.subsample_420, &subsample_420_scalar);
+    EXPECT_STREQ(table.dct_2d_forward_impl, "scalar");
+    EXPECT_EQ(table.dct_2d_forward, &dct_2d_forward_scalar);
+    EXPECT_EQ(table.dct_2d_inverse, &dct_2d_inverse_scalar);
+    EXPECT_EQ(table.haar_2d_forward, &haar_2d_forward_scalar);
+    EXPECT_EQ(table.haar_2d_inverse, &haar_2d_inverse_scalar);
     const auto in = RandomPlane(37, 23, 0, 4095, 7);
     ExpectSubsampleIdentical(in, 37, 23, &subsample_420);
     // Restore real detection: AVX2 must be selected again here.
@@ -256,6 +273,111 @@ TEST(Subsample420Avx2Test, MatchesScalarExhaustiveSmallSizes) {
             const auto in = RandomPlane(w, h, 0, 4095, seed++);
             ExpectSubsampleIdentical(in, w, h, &arch::subsample_420_avx2);
         }
+    }
+}
+
+// S2: DCT/Haar AVX2 must be bit-identical to scalar (memcmp, not
+// tolerance) — one lane per output, scalar mul/add order per lane.
+namespace {
+
+void ExpectTransformIdentical(const DctBlock& in,
+                              dispatch::Transform2dFn scalar_fn,
+                              dispatch::Transform2dFn avx2_fn,
+                              const char* what) {
+    DctBlock ref = in;
+    DctBlock got = in;
+    scalar_fn(ref);
+    avx2_fn(got);
+    EXPECT_EQ(std::memcmp(ref.data(), got.data(), sizeof(ref)), 0) << what;
+}
+
+void ExpectAllTransformsIdentical(const DctBlock& in, const char* what) {
+    ExpectTransformIdentical(in, &dct_2d_forward_scalar,
+                             &arch::dct_2d_forward_avx2, what);
+    ExpectTransformIdentical(in, &dct_2d_inverse_scalar,
+                             &arch::dct_2d_inverse_avx2, what);
+    ExpectTransformIdentical(in, &haar_2d_forward_scalar,
+                             &arch::haar_2d_forward_avx2, what);
+    ExpectTransformIdentical(in, &haar_2d_inverse_scalar,
+                             &arch::haar_2d_inverse_avx2, what);
+}
+
+}  // namespace
+
+TEST(TransformAvx2Test, MatchesScalarRandomAllDepths) {
+    std::mt19937 rng(20261214);
+    // Residual-like ranges per bit depth, plus coefficient-scale.
+    const float ranges[] = {255.0f, 1023.0f, 4095.0f, 32768.0f};
+    for (float range : ranges) {
+        std::uniform_real_distribution<float> dist(-range, range);
+        for (int iter = 0; iter < 200; ++iter) {
+            DctBlock block;
+            for (float& v : block) v = dist(rng);
+            ExpectAllTransformsIdentical(block, "random");
+        }
+        // Integer-valued samples (pixel residuals are exact ints).
+        std::uniform_int_distribution<int> idist(
+            -static_cast<int>(range), static_cast<int>(range));
+        for (int iter = 0; iter < 200; ++iter) {
+            DctBlock block;
+            for (float& v : block) v = static_cast<float>(idist(rng));
+            ExpectAllTransformsIdentical(block, "random-int");
+        }
+    }
+}
+
+TEST(TransformAvx2Test, MatchesScalarAdversarial) {
+    std::vector<DctBlock> blocks;
+    DctBlock b{};
+    b.fill(0.0f);
+    blocks.push_back(b);
+    b.fill(-0.0f);
+    blocks.push_back(b);
+    b.fill(128.0f);
+    blocks.push_back(b);
+    for (int i = 0; i < 64; ++i) {  // checkerboard extremes
+        b[i] = ((i / 8 + i % 8) % 2 == 0) ? 4095.0f : -4095.0f;
+    }
+    blocks.push_back(b);
+    for (int i = 0; i < 64; ++i) {  // ramp with .5 ties
+        b[i] = static_cast<float>(i) - 31.5f;
+    }
+    blocks.push_back(b);
+    for (int i = 0; i < 64; ++i) {  // denormals and tiny values
+        b[i] = (i % 2 == 0) ? 1e-42f : -3e-41f;
+    }
+    blocks.push_back(b);
+    for (int i = 0; i < 64; ++i) {  // huge magnitudes
+        b[i] = (i % 3 == 0) ? 1e30f : ((i % 3 == 1) ? -1e30f : 1.0f);
+    }
+    blocks.push_back(b);
+    for (int i = 0; i < 64; ++i) {  // single impulse, each position
+        DctBlock imp{};
+        imp.fill(0.0f);
+        imp[i] = 2047.0f;
+        blocks.push_back(imp);
+    }
+    for (const DctBlock& block : blocks) {
+        ExpectAllTransformsIdentical(block, "adversarial");
+    }
+}
+
+TEST(TransformTest, DispatchedMatchesScalar) {
+    std::mt19937 rng(99);
+    std::uniform_real_distribution<float> dist(-4095.0f, 4095.0f);
+    for (int iter = 0; iter < 100; ++iter) {
+        DctBlock in;
+        for (float& v : in) v = dist(rng);
+        DctBlock ref = in;
+        DctBlock got = in;
+        dct_2d_forward_scalar(ref);
+        dct_2d_forward(got);
+        EXPECT_EQ(std::memcmp(ref.data(), got.data(), sizeof(ref)), 0);
+        ref = in;
+        got = in;
+        haar_2d_inverse_scalar(ref);
+        haar_2d_inverse(got);
+        EXPECT_EQ(std::memcmp(ref.data(), got.data(), sizeof(ref)), 0);
     }
 }
 

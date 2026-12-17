@@ -24,6 +24,8 @@
 #include <cstdint>
 #include <immintrin.h>
 
+#include "../../core/dct.h"
+
 namespace wk::arch {
 
 // K6 subsample_420, AVX2. Bit-identical to subsample_420_scalar for
@@ -84,6 +86,167 @@ void subsample_420_avx2(const int16_t* in, int16_t* out, uint32_t width,
             out_row[col] = static_cast<int16_t>((sum + 2) / 4);
         }
     }
+}
+
+// K1/K2 DCT + Haar 8x8, AVX2. Bit-identical to scalar by
+// construction: one lane per output coefficient (forward) or output
+// sample (inverse), and each lane runs the scalar mul/add sequence
+// in the same order (index 0..7, mul then add, never FMA — this TU
+// is -mavx2 -ffp-contract=off, no -mfma). Basis tables come from
+// dct.cpp accessors (exact same float bits); the transposed copies
+// below only copy bits. Column passes run as row passes between two
+// register transposes (pure data movement, no arithmetic).
+namespace {
+
+using Table8 = std::array<std::array<float, 8>, 8>;
+
+Table8 transposed(const Table8& table) {
+    Table8 out{};
+    for (int k = 0; k < 8; ++k) {
+        for (int n = 0; n < 8; ++n) {
+            out[n][k] = table[k][n];
+        }
+    }
+    return out;
+}
+
+const Table8& cosine_transposed() {
+    static const Table8 table = transposed(cosine_table());
+    return table;
+}
+
+const Table8& haar_transposed() {
+    static const Table8 table = transposed(haar_table());
+    return table;
+}
+
+// alpha(0) literal must match dct.cpp alpha() bit for bit. Built
+// inside the kernel, never as a global: a global __m256 initializer
+// could emit AVX2 instructions at program startup on machines
+// without AVX2, before dispatch ever picks the scalar path.
+constexpr float kAlpha0 = 0.35355339059327376220f;
+
+// Forward 1D: lane k accumulates sum_n data[n] * table[k][n].
+__m256 forward_1d(__m256 data, const Table8& table_t, bool scale_alpha) {
+    alignas(32) float in[8];
+    _mm256_store_ps(in, data);
+    __m256 acc = _mm256_setzero_ps();
+    for (int n = 0; n < 8; ++n) {
+        acc = _mm256_add_ps(
+            acc, _mm256_mul_ps(_mm256_set1_ps(in[n]),
+                               _mm256_loadu_ps(table_t[n].data())));
+    }
+    if (scale_alpha) {
+        acc = _mm256_mul_ps(
+            acc, _mm256_set_ps(0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f,
+                               kAlpha0));
+    }
+    return acc;
+}
+
+// Inverse 1D: lane n accumulates sum_k term[k] * table[k][n], where
+// term[k] is alpha(k)*data[k] for DCT, data[k] for Haar (scalar mul,
+// same association as dct.cpp).
+__m256 inverse_1d(__m256 data, const Table8& table, bool scale_alpha) {
+    alignas(32) float in[8];
+    _mm256_store_ps(in, data);
+    __m256 acc = _mm256_setzero_ps();
+    for (int k = 0; k < 8; ++k) {
+        const float term =
+            scale_alpha ? ((k == 0 ? kAlpha0 : 0.5f) * in[k]) : in[k];
+        acc = _mm256_add_ps(
+            acc, _mm256_mul_ps(_mm256_set1_ps(term),
+                               _mm256_loadu_ps(table[k].data())));
+    }
+    return acc;
+}
+
+void transpose_8x8(__m256 rows[8]) {
+    const __m256 t0 = _mm256_unpacklo_ps(rows[0], rows[1]);
+    const __m256 t1 = _mm256_unpackhi_ps(rows[0], rows[1]);
+    const __m256 t2 = _mm256_unpacklo_ps(rows[2], rows[3]);
+    const __m256 t3 = _mm256_unpackhi_ps(rows[2], rows[3]);
+    const __m256 t4 = _mm256_unpacklo_ps(rows[4], rows[5]);
+    const __m256 t5 = _mm256_unpackhi_ps(rows[4], rows[5]);
+    const __m256 t6 = _mm256_unpacklo_ps(rows[6], rows[7]);
+    const __m256 t7 = _mm256_unpackhi_ps(rows[6], rows[7]);
+    const __m256 u0 = _mm256_shuffle_ps(t0, t2, 0x44);
+    const __m256 u1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+    const __m256 u2 = _mm256_shuffle_ps(t1, t3, 0x44);
+    const __m256 u3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+    const __m256 u4 = _mm256_shuffle_ps(t4, t6, 0x44);
+    const __m256 u5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+    const __m256 u6 = _mm256_shuffle_ps(t5, t7, 0x44);
+    const __m256 u7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+    rows[0] = _mm256_permute2f128_ps(u0, u4, 0x20);
+    rows[1] = _mm256_permute2f128_ps(u1, u5, 0x20);
+    rows[2] = _mm256_permute2f128_ps(u2, u6, 0x20);
+    rows[3] = _mm256_permute2f128_ps(u3, u7, 0x20);
+    rows[4] = _mm256_permute2f128_ps(u0, u4, 0x31);
+    rows[5] = _mm256_permute2f128_ps(u1, u5, 0x31);
+    rows[6] = _mm256_permute2f128_ps(u2, u6, 0x31);
+    rows[7] = _mm256_permute2f128_ps(u3, u7, 0x31);
+}
+
+void load_rows(const std::array<float, 64>& block, __m256 rows[8]) {
+    for (int r = 0; r < 8; ++r) {
+        rows[r] = _mm256_loadu_ps(&block[r * 8]);
+    }
+}
+
+void store_rows(std::array<float, 64>& block, const __m256 rows[8]) {
+    for (int r = 0; r < 8; ++r) {
+        _mm256_storeu_ps(&block[r * 8], rows[r]);
+    }
+}
+
+void transform_2d_avx2(std::array<float, 64>& block, const Table8& table,
+                       const Table8& table_t, bool inverse,
+                       bool scale_alpha) {
+    __m256 rows[8];
+    load_rows(block, rows);
+    if (!inverse) {
+        for (int r = 0; r < 8; ++r) {
+            rows[r] = forward_1d(rows[r], table_t, scale_alpha);
+        }
+        transpose_8x8(rows);
+        for (int r = 0; r < 8; ++r) {
+            rows[r] = forward_1d(rows[r], table_t, scale_alpha);
+        }
+        transpose_8x8(rows);
+    } else {
+        transpose_8x8(rows);
+        for (int r = 0; r < 8; ++r) {
+            rows[r] = inverse_1d(rows[r], table, scale_alpha);
+        }
+        transpose_8x8(rows);
+        for (int r = 0; r < 8; ++r) {
+            rows[r] = inverse_1d(rows[r], table, scale_alpha);
+        }
+    }
+    store_rows(block, rows);
+}
+
+}  // namespace
+
+void dct_2d_forward_avx2(std::array<float, 64>& block) {
+    transform_2d_avx2(block, cosine_table(), cosine_transposed(),
+                      false, true);
+}
+
+void dct_2d_inverse_avx2(std::array<float, 64>& block) {
+    transform_2d_avx2(block, cosine_table(), cosine_transposed(),
+                      true, true);
+}
+
+void haar_2d_forward_avx2(std::array<float, 64>& block) {
+    transform_2d_avx2(block, haar_table(), haar_transposed(),
+                      false, false);
+}
+
+void haar_2d_inverse_avx2(std::array<float, 64>& block) {
+    transform_2d_avx2(block, haar_table(), haar_transposed(),
+                      true, false);
 }
 
 }  // namespace wk::arch

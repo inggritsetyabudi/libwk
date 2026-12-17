@@ -18,6 +18,7 @@
 // in per-file AVX2 translation units in this folder, so no intrinsic
 // ever leaks into src/core/. Call only via wk::dispatch::table()
 // (or directly from tests); never call from core code.
+#include <array>
 #include <cstdint>
 
 namespace wk::arch {
@@ -27,5 +28,14 @@ namespace wk::arch {
 // alignment; handles odd widths/heights via a scalar tail.
 void subsample_420_avx2(const int16_t* in, int16_t* out, uint32_t width,
                          uint32_t height);
+
+// K1/K2 DCT + Haar 8x8 2D transforms, AVX2: bit-identical to the
+// scalar transforms for any float input. One lane per output
+// coefficient/sample; per-lane mul/add order matches scalar exactly,
+// no FMA (see kernels_avx2.cpp).
+void dct_2d_forward_avx2(std::array<float, 64>& block);
+void dct_2d_inverse_avx2(std::array<float, 64>& block);
+void haar_2d_forward_avx2(std::array<float, 64>& block);
+void haar_2d_inverse_avx2(std::array<float, 64>& block);
 
 }  // namespace wk::arch

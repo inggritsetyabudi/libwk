@@ -11,7 +11,7 @@
 wk_read_sources(arch_x86_64 WK_ARCH_TARGET_SOURCES)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_source_files_properties(${WK_ARCH_TARGET_SOURCES}
-        PROPERTIES COMPILE_OPTIONS "-mavx2")
+        PROPERTIES COMPILE_OPTIONS "-mavx2;-ffp-contract=off")
 endif()
 set(WK_ARCH_TARGET_HEADERS
     "${CMAKE_CURRENT_LIST_DIR}/cpu_features.h"

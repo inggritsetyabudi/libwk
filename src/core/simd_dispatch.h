@@ -19,6 +19,7 @@
 // calls kernels only through this table — no intrinsics in core.
 // Each entry carries its implementation name so tests can prove
 // which path the dispatch actually picked (G6).
+#include <array>
 #include <cstdint>
 
 // Relative include (like threading.h): resolves from this file's own
@@ -32,10 +33,20 @@ namespace wk::dispatch {
 using Subsample420Fn = void (*)(const int16_t* in, int16_t* out,
                                 uint32_t width, uint32_t height);
 
+using Transform2dFn = void (*)(std::array<float, 64>& block);
+
 struct Table {
     Subsample420Fn subsample_420 = nullptr;
     // "scalar" | "avx2" — which implementation subsample_420 points to.
     const char* subsample_420_impl = "scalar";
+    Transform2dFn dct_2d_forward = nullptr;
+    const char* dct_2d_forward_impl = "scalar";
+    Transform2dFn dct_2d_inverse = nullptr;
+    const char* dct_2d_inverse_impl = "scalar";
+    Transform2dFn haar_2d_forward = nullptr;
+    const char* haar_2d_forward_impl = "scalar";
+    Transform2dFn haar_2d_inverse = nullptr;
+    const char* haar_2d_inverse_impl = "scalar";
 };
 
 // The resolved table (same object on every call).
